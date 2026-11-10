@@ -152,12 +152,13 @@ func jsStringLiteral(s string) string {
 //     IDLE sessions via client.session.prompt with a synthetic-flagged
 //     part (so this plugin's own chat.message hook neither captures the
 //     bridge's delivery as a human UserPromptSubmit nor marks the session
-//     busy for its own delivery), ACKs only after a successful prompt and
+//     busy for its own delivery), and into each LLM context as one bounded
+//     batch even while busy. ACKs follow a successful host handoff and
 //     flushes the ACK for the successful subset even when a later message
 //     in the same drain fails, never re-prompts an id whose ACK retry is
 //     still pending, keeps ACK memory bounded (delivered set drains on
 //     ACK; a small recently-acked ring absorbs server-side read/ack
-//     races), defers delivery while a session is busy OR has unknown busy
+//     races), defers idle wakes while a session is busy OR has unknown busy
 //     state (a restored session whose status snapshot failed is never
 //     assumed idle), treats provider "retry" status as busy, queues
 //     exactly one subsequent drain for hints arriving mid-delivery, and
@@ -871,7 +872,10 @@ function punkCore(directory, host) {
   // punkDeliverSession runs one leased fetch pass and delivers its
   // messages, one prompt per message, only while the session is idle
   // (busy === false: known idle, not unknown), still bound, and
-  // registered. The pass is the shared inboxBridgeCoreJS machinery:
+  // registered. With a context push callback it instead appends one
+  // bounded rendered batch to the current LLM call, regardless of busy
+  // state, without a prompt, wake budget, or chained catch-up passes.
+  // The pass is the shared inboxBridgeCoreJS machinery:
   // M10 lease with this session's owner, PUNK_MESSAGING_FROM allowlist,
   // and starvation-safe multi-round reads. Prompts are capped by the
   // shared wake cap (PUNK_MESSAGING_MAX_CONTINUE per window, 0 disables
@@ -896,16 +900,21 @@ function punkCore(directory, host) {
   // diagnostics observation. Identity is re-checked after every await:
   // results are never applied to a disposed, deleted, or rebound
   // session. Never rejects.
-  async function punkDeliverSession(sessionID) {
+  async function punkDeliverSession(sessionID, push) {
+    const inTurn = typeof push === "function"
     const st = punkSessions.get(sessionID)
-    if (!st || !st.registered || !st.recoveryReady || st.bindingPending || st.busy !== false || st.delivering) return
+    if (!st || !st.registered || !st.recoveryReady || st.bindingPending || (!inTurn && (st.busy !== false || st.promptPending)) || st.delivering) return
     st.delivering = true
+    let finishContext = null
+    if (inTurn) {
+      st.contextDone = new Promise((resolve) => { finishContext = resolve })
+    }
     let promptFailed = false
     let ackFailed = false
     let renderFailed = false
     try {
       const ns = st.ns
-      if (!ns || !punkAlive(st, sessionID) || st.busy !== false) return
+      if (!ns || !punkAlive(st, sessionID) || (!inTurn && st.busy !== false)) return
       const pass = await punkInboxFetchPass(ns, st)
       if (!punkAlive(st, sessionID) || st.bindingPending) {
         await punkInboxReleasePass(ns, st, pass)
@@ -932,8 +941,60 @@ function punkCore(directory, host) {
       if (pass.deniedCount > 0) {
         console.error("punk connect opencode: held back " + pass.deniedCount + " message(s) from senders outside PUNK_MESSAGING_FROM")
       }
+      // An idle prompt may remain pending for a whole business turn.
+      // Keep only its first row leased; release unhanded siblings so the
+      // next context hook can acquire them without waiting for expiry.
+      // This outer pass must never render or ACK those released rows.
+      if (!inTurn && pass.deliver.length > 1) {
+        const siblings = pass.deliver.splice(1)
+        await punkInboxReleaseIds(ns, st, siblings.map((m) => m.id))
+        if (!punkAlive(st, sessionID) || st.bindingPending) {
+          await punkInboxReleasePass(ns, st, pass)
+          return
+        }
+      }
+      // An outstanding SDK prompt has not confirmed receipt yet. Even
+      // after its lease expires, context catch-up must not render or ACK
+      // that same row; release any reacquired lease for the later re-ACK.
+      if (inTurn && st.promptMessage) {
+        pass.deliver = pass.deliver.filter((m) => {
+          if (m.id !== st.promptMessage) return true
+          pass.denied.push(m.id)
+          return false
+        })
+      }
       const toAck = []
-      for (let i = 0; i < pass.deliver.length; i++) {
+      // A context hook hands one bounded batch to the current LLM call.
+      // It shares the drain lock and ACK/recovery lifecycle, but never
+      // starts a prompt or spends the idle wake budget.
+      if (inTurn && pass.deliver.length && punkAlive(st, sessionID) && !st.bindingPending) {
+        const rend = punkRenderInbox(ns, st.agent, pass.deliver)
+        if (rend.text && rend.used.length) {
+          let handed = false
+          try {
+            handed = (await push(rend.text)) !== false
+          } catch (err) {
+            promptFailed = true
+          }
+          if (!punkAlive(st, sessionID) || st.bindingPending) {
+            await punkInboxReleasePass(ns, st, pass)
+            return
+          }
+          if (handed) {
+            for (const m of rend.used) {
+              st.delivered.add(m.id)
+              toAck.push(m.id)
+            }
+            await punkRecoverySave(ns, st)
+            if (!punkAlive(st, sessionID)) return
+          } else {
+            promptFailed = true
+          }
+        } else {
+          renderFailed = true
+        }
+      }
+      for (let i = 0; !inTurn && i < pass.deliver.length; i++) {
         const m = pass.deliver[i]
         if (st.busy !== false || st.bindingPending || !punkAlive(st, sessionID)) break
         if (!punkInboxWakeAllowed(st)) break
@@ -942,7 +1003,17 @@ function punkCore(directory, host) {
           renderFailed = true
           break
         }
+        // The SDK may keep its prompt promise pending for the entire run.
+        // Yield only the inbox lane while the host works: context catch-up
+        // can acquire it, but promptPending forbids another idle prompt.
+        st.promptMessage = m.id
+        st.promptPending = true
+        st.delivering = false
         const ok = await punkPromptSession(sessionID, rend.text)
+        while (st.contextDone) await st.contextDone
+        st.delivering = true
+        st.promptPending = false
+        st.promptMessage = null
         if (!punkAlive(st, sessionID)) return
         if (!ok) {
           // Failed delivery: stop prompting further messages, but the
@@ -987,7 +1058,7 @@ function punkCore(directory, host) {
       // window rolls instead of waiting for an unrelated event. Skipped
       // when the break was busy-driven (session.idle drains then) or
       // when waking is disabled outright (cap 0: no timer can ever help).
-      if (leftoverDeliver.length > 0 && !punkInboxWakeAllowed(st)) {
+      if (!inTurn && leftoverDeliver.length > 0 && !punkInboxWakeAllowed(st)) {
         punkInboxScheduleWakeRetry(st, punkInboxNextWakeDelayMs(st), () => punkRequestDrain(sessionID))
       }
       // A pass that returned deliver rows before scanning the whole
@@ -1000,6 +1071,7 @@ function punkCore(directory, host) {
       // mid-batch). The chain is bounded: an exhausted or empty pass, a
       // failed prompt, a suppressed row, or a busy session ends it.
       if (
+        !inTurn &&
         !pass.exhausted &&
         pass.deliver.length > 0 &&
         toAck.length === pass.deliver.length &&
@@ -1016,9 +1088,9 @@ function punkCore(directory, host) {
       // the unconfirmed handoff with the scheduled re-ack time; a
       // denied-sender-only pass reports the filter; everything else ran
       // clean.
-      if (st.busy !== false) {
+      if (!inTurn && st.busy !== false) {
         punkDiagReport(st, "waiting_for_idle")
-      } else if (leftoverDeliver.length > 0 && !punkInboxWakeAllowed(st)) {
+      } else if (!inTurn && leftoverDeliver.length > 0 && !punkInboxWakeAllowed(st)) {
         const maxCont = punkInboxEnvIntNonNeg("PUNK_MESSAGING_MAX_CONTINUE", PUNK_INBOX_WAKE_MAX_DEFAULT)
         if (maxCont <= 0) {
           punkDiagReport(st, "disabled")
@@ -1043,7 +1115,11 @@ function punkCore(directory, host) {
       console.error("punk connect opencode: messaging delivery failed:", err && err.message ? err.message : err)
     } finally {
       st.delivering = false
-      if (st.drainQueued) {
+      if (finishContext) {
+        st.contextDone = null
+        finishContext()
+      }
+      if (st.drainQueued && !st.promptPending) {
         st.drainQueued = false
         if (punkAlive(st, sessionID)) {
           punkDeliverSession(sessionID)
@@ -1236,6 +1312,8 @@ function punkCore(directory, host) {
     //     (injectedSessions): marked BEFORE the fetch, so one transient
     //     failure disables it for the rest of the session rather than
     //     stalling every turn.
+    //   - A bounded inbox batch is handed to EVERY call after binding and
+    //     recovery, sharing the idle drain lock and receipt ACK safeguards.
     //   - The messaging guidance block rides EVERY call: the host hands
     //     the plugin a fresh system array per LLM turn, so a block
     //     pushed only once would vanish from every subsequent turn. Its
@@ -1259,6 +1337,7 @@ function punkCore(directory, host) {
           const bound = await punkRefreshSession(sessionID)
           if (bound && punkAlive(bound, sessionID)) {
             push(punkMessagingBlock(bound.ns, sessionID))
+            await punkDeliverSession(sessionID, push)
           } else {
             st.namespaceNegUntil = Date.now() + 15000
           }
@@ -1562,7 +1641,8 @@ async function punkSetupV2(ctx) {
   await register("session", "hook", "context", async (e) => {
     try {
       await core.injectContext(e.sessionID, (text) => {
-        if (Array.isArray(e.system)) e.system.push({ type: "text", text: text })
+        if (!Array.isArray(e.system)) return false
+        return e.system.push({ type: "text", text: text })
       })
     } catch (err) {
       console.error("punk connect opencode: context injection failed:", err && err.message ? err.message : err)
