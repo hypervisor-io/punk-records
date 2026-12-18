@@ -25,7 +25,10 @@ func (s *Store) ArchiveReadMessages(ctx context.Context, ns, archive string) (in
 }
 
 // RestoreArchivedMessages moves every message of archive back into ns,
-// the inverse of ArchiveReadMessages.
+// the inverse of ArchiveReadMessages. If ns already holds a message with
+// the same (sender, idempotency_key), the archived copy's idempotency_key
+// is cleared before moving so both messages remain intact without
+// violating the unique index.
 func (s *Store) RestoreArchivedMessages(ctx context.Context, archive, ns string) (int64, error) {
 	if err := checkNamespace(ns); err != nil {
 		return 0, err
@@ -33,12 +36,38 @@ func (s *Store) RestoreArchivedMessages(ctx context.Context, archive, ns string)
 	if err := checkNamespace(archive); err != nil {
 		return 0, err
 	}
-	r, err := s.db.ExecContext(ctx, s.db.Rebind(
-		`UPDATE agent_messages SET namespace = $1 WHERE namespace = $2`), ns, archive)
-	if err != nil {
-		return 0, fmt.Errorf("restore messages: %w", err)
+	if archive == ns {
+		return 0, nil
 	}
-	return r.RowsAffected()
+	var moved int64
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(`
+			UPDATE agent_messages SET idempotency_key = NULL
+			WHERE namespace = $1 AND idempotency_key IS NOT NULL
+			  AND EXISTS (
+			      SELECT 1 FROM agent_messages live
+			      WHERE live.namespace = $2
+			        AND live.sender = agent_messages.sender
+			        AND live.idempotency_key = agent_messages.idempotency_key
+			  )`), archive, ns); err != nil {
+			return fmt.Errorf("restore messages clear colliding idempotency keys: %w", err)
+		}
+		r, err := tx.ExecContext(ctx, s.db.Rebind(
+			`UPDATE agent_messages SET namespace = $1 WHERE namespace = $2`), ns, archive)
+		if err != nil {
+			return fmt.Errorf("restore messages: %w", err)
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return err
+		}
+		moved = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
 }
 
 // MessageStats summarizes a namespace's mail for the consolidation

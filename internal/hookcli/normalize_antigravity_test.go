@@ -5,24 +5,24 @@ import (
 	"testing"
 )
 
-// TestTranslateAntigravityPreInvocationFirstCallIsSessionStart pins the
-// invocationNum==0 -> SessionStart mapping: session_id from conversationId,
-// cwd from workspacePaths[0], source "antigravity".
-func TestTranslateAntigravityPreInvocationFirstCallIsSessionStart(t *testing.T) {
+// TestTranslateAntigravitySessionStart pins SessionStart mapping:
+// session_id from conversationId, cwd from cwd (falling back to
+// workspacePaths[0]), source "antigravity".
+func TestTranslateAntigravitySessionStart(t *testing.T) {
 	raw := []byte(`{
-		"invocationNum": 0,
-		"initialNumSteps": 0,
+		"hookEventName": "SessionStart",
 		"conversationId": "conv-ag-1",
+		"cwd": "/home/u/agproj-cwd",
 		"workspacePaths": ["/home/u/agproj"],
-		"transcriptPath": "~/.gemini/antigravity/brain/conv-ag-1/.system_generated/logs/transcript.jsonl",
-		"artifactDirectoryPath": "~/.gemini/antigravity/brain/conv-ag-1"
+		"transcriptPath": "~/.gemini/antigravity-cli/brain/conv-ag-1/.system_generated/logs/transcript.jsonl",
+		"artifactDirectoryPath": "~/.gemini/antigravity-cli/brain/conv-ag-1"
 	}`)
-	out, ok, err := translateAntigravity("PreInvocation", raw)
+	out, ok, err := translateAntigravity("SessionStart", raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !ok {
-		t.Fatal("invocationNum==0 must be captured (ok=true)")
+		t.Fatal("SessionStart must be captured (ok=true)")
 	}
 	env := decodeEnvelope(t, out)
 	if env.HookEventName != "SessionStart" {
@@ -31,22 +31,88 @@ func TestTranslateAntigravityPreInvocationFirstCallIsSessionStart(t *testing.T) 
 	if env.SessionID != "conv-ag-1" {
 		t.Fatalf("session_id = %q, want conv-ag-1", env.SessionID)
 	}
-	if env.CWD != "/home/u/agproj" {
-		t.Fatalf("cwd = %q, want workspacePaths[0]", env.CWD)
+	if env.CWD != "/home/u/agproj-cwd" {
+		t.Fatalf("cwd = %q, want cwd field preferred over workspacePaths[0]", env.CWD)
 	}
 	if env.Source != "antigravity" {
 		t.Fatalf("source = %q, want antigravity", env.Source)
 	}
 }
 
+// TestTranslateAntigravityPreInvocationUserPromptSubmit pins
+// PreInvocation (invocationNum==0 && lastUserInput != "") ->
+// UserPromptSubmit mapping with deterministic per-turn prompt_id.
+func TestTranslateAntigravityPreInvocationUserPromptSubmit(t *testing.T) {
+	raw := []byte(`{
+		"invocationNum": 0,
+		"initialNumSteps": 4,
+		"lastUserInput": "Fix the failing unit test",
+		"conversationId": "conv-ag-1",
+		"workspacePaths": ["/home/u/agproj"]
+	}`)
+	out, ok, err := translateAntigravity("PreInvocation", raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
+		t.Fatal("invocationNum==0 with lastUserInput must be captured (ok=true)")
+	}
+	env := decodeEnvelope(t, out)
+	if env.HookEventName != "UserPromptSubmit" {
+		t.Fatalf("hook_event_name = %q, want UserPromptSubmit", env.HookEventName)
+	}
+	if env.Prompt != "Fix the failing unit test" {
+		t.Fatalf("prompt = %q, want lastUserInput", env.Prompt)
+	}
+	if env.PromptID == "" {
+		t.Fatal("prompt_id must be non-empty")
+	}
+
+	// Deterministic for identical turn inputs.
+	outAgain, _, _ := translateAntigravity("PreInvocation", raw)
+	if envAgain := decodeEnvelope(t, outAgain); envAgain.PromptID != env.PromptID {
+		t.Fatalf("prompt_id must be deterministic: %q != %q", envAgain.PromptID, env.PromptID)
+	}
+
+	// Different initialNumSteps in the same conversation must produce a
+	// distinct prompt_id even if lastUserInput is identical.
+	laterTurn := []byte(`{
+		"invocationNum": 0,
+		"initialNumSteps": 12,
+		"lastUserInput": "Fix the failing unit test",
+		"conversationId": "conv-ag-1",
+		"workspacePaths": ["/home/u/agproj"]
+	}`)
+	outLater, ok, err := translateAntigravity("PreInvocation", laterTurn)
+	if err != nil || !ok {
+		t.Fatalf("later turn: ok=%v err=%v", ok, err)
+	}
+	if envLater := decodeEnvelope(t, outLater); envLater.PromptID == env.PromptID {
+		t.Fatalf("different turn initialNumSteps must not collide on prompt_id: %q", env.PromptID)
+	}
+
+	// Empty lastUserInput must skip cleanly.
+	emptyInput := []byte(`{
+		"invocationNum": 0,
+		"initialNumSteps": 0,
+		"lastUserInput": "",
+		"conversationId": "conv-ag-1",
+		"workspacePaths": ["/home/u/agproj"]
+	}`)
+	outEmpty, ok, err := translateAntigravity("PreInvocation", emptyInput)
+	if err != nil || ok || outEmpty != nil {
+		t.Fatalf("empty lastUserInput must skip cleanly: ok=%v err=%v out=%s", ok, err, outEmpty)
+	}
+}
+
 // TestTranslateAntigravityPreInvocationLaterCallSkips is the distractor
-// case: invocationNum != 0 (a later model call in the same conversation's
-// agentic loop, not the conversation's first) must be skipped, not
-// captured as a second SessionStart.
+// case: invocationNum != 0 (a later model call in the same turn's
+// tool-call loop) must be skipped so it never re-captures the same prompt.
 func TestTranslateAntigravityPreInvocationLaterCallSkips(t *testing.T) {
 	raw := []byte(`{
 		"invocationNum": 3,
 		"initialNumSteps": 10,
+		"lastUserInput": "Fix the failing unit test",
 		"conversationId": "conv-ag-1",
 		"workspacePaths": ["/home/u/agproj"]
 	}`)
@@ -130,6 +196,80 @@ func TestTranslateAntigravityPostToolUse(t *testing.T) {
 	}
 	if len(okEnv.ToolResponse) != 0 {
 		t.Fatalf("successful step must not fabricate a tool_response, got %s", okEnv.ToolResponse)
+	}
+}
+
+// TestTranslateAntigravityPostToolUseToolCall pins v1.6.0 toolCall
+// {id, name, args} and cwd preference over workspacePaths[0].
+func TestTranslateAntigravityPostToolUseToolCall(t *testing.T) {
+	raw := []byte(`{
+		"hookEventName": "PostToolUse",
+		"toolCall": {
+			"id": "toolu_01",
+			"name": "run_command",
+			"args": {"CommandLine": "go test ./..."}
+		},
+		"stepIdx": 5,
+		"error": "exit status 1",
+		"conversationId": "conv-ag-tc",
+		"cwd": "/repo/subdir",
+		"workspacePaths": ["/repo"]
+	}`)
+	out, ok, err := translateAntigravity("", raw)
+	if err != nil || !ok {
+		t.Fatalf("translateAntigravity: ok=%v err=%v", ok, err)
+	}
+	env := decodeEnvelope(t, out)
+	if env.HookEventName != "PostToolUse" || env.ToolUseID != "toolu_01" || env.ToolName != "run_command" {
+		t.Fatalf("envelope = %+v", env)
+	}
+	if env.CWD != "/repo/subdir" {
+		t.Fatalf("cwd = %q, want /repo/subdir", env.CWD)
+	}
+	var args struct {
+		CommandLine string `json:"CommandLine"`
+	}
+	if err := json.Unmarshal(env.ToolInput, &args); err != nil || args.CommandLine != "go test ./..." {
+		t.Fatalf("tool_input = %s (%v)", env.ToolInput, err)
+	}
+	var resp string
+	if err := json.Unmarshal(env.ToolResponse, &resp); err != nil || resp != "exit status 1" {
+		t.Fatalf("tool_response = %s (%v)", env.ToolResponse, err)
+	}
+}
+
+// TestTranslateAntigravityHookEventNameFallback verifies hookEventName in
+// the payload is used when event is empty, and explicit event wins when
+// both are supplied.
+func TestTranslateAntigravityHookEventNameFallback(t *testing.T) {
+	raw := []byte(`{
+		"hookEventName": "SessionStart",
+		"conversationId": "conv-ev",
+		"workspacePaths": ["/repo"]
+	}`)
+	out, ok, err := translateAntigravity("", raw)
+	if err != nil || !ok {
+		t.Fatalf("empty event fallback: ok=%v err=%v", ok, err)
+	}
+	if env := decodeEnvelope(t, out); env.HookEventName != "SessionStart" {
+		t.Fatalf("hook_event_name = %q, want SessionStart", env.HookEventName)
+	}
+
+	// Explicit --event wins over hookEventName.
+	rawBoth := []byte(`{
+		"hookEventName": "SessionStart",
+		"executionNum": 1,
+		"terminationReason": "NO_TOOL_CALL",
+		"fullyIdle": true,
+		"conversationId": "conv-ev",
+		"workspacePaths": ["/repo"]
+	}`)
+	outOverride, ok, err := translateAntigravity("Stop", rawBoth)
+	if err != nil || !ok {
+		t.Fatalf("explicit event override: ok=%v err=%v", ok, err)
+	}
+	if env := decodeEnvelope(t, outOverride); env.HookEventName != "Stop" {
+		t.Fatalf("explicit event must win: got %q, want Stop", env.HookEventName)
 	}
 }
 
@@ -259,8 +399,8 @@ func TestTranslateAntigravityMalformedJSON(t *testing.T) {
 // simply be empty (AgentNamespace's own "agent-default" fallback handles
 // that server-side).
 func TestTranslateAntigravityNoWorkspacePathsYieldsEmptyCWD(t *testing.T) {
-	raw := []byte(`{"invocationNum":0,"conversationId":"conv-ag-5"}`)
-	out, ok, err := translateAntigravity("PreInvocation", raw)
+	raw := []byte(`{"conversationId":"conv-ag-5"}`)
+	out, ok, err := translateAntigravity("SessionStart", raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

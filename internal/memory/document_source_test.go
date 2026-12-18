@@ -348,10 +348,7 @@ func TestWriteDocumentSourceSecretMetadata(t *testing.T) {
 // TestWriteDocumentSourceExportImportRoundTrip: source metadata lives in
 // fact attributes, which ExportJSONL/ImportJSONL carry, so an export/
 // import round-trip preserves chunk provenance (and the fact IDs old
-// citations name). Boundary: the source_ref COLUMN is not part of the
-// exportRecord shape (pre-existing export scope: id/key/action/body/
-// attributes/author/created_at), which is why the canonical provenance
-// is the attributes map.
+// citations name) along with the source_ref column.
 func TestWriteDocumentSourceExportImportRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	s1, _, _ := newTest(t)
@@ -389,6 +386,9 @@ func TestWriteDocumentSourceExportImportRoundTrip(t *testing.T) {
 		gf, ok := byKey[wf.Key]
 		if !ok {
 			t.Fatalf("chunk %s did not round-trip", wf.Key)
+		}
+		if gf.SourceRef != wf.SourceRef {
+			t.Errorf("chunk %s lost its source reference: %q", wf.Key, gf.SourceRef)
 		}
 		if gf.ID != wf.ID {
 			t.Fatalf("chunk %s ID changed: %s != %s", wf.Key, gf.ID, wf.ID)

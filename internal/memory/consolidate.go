@@ -45,7 +45,8 @@ func (s *Store) Consolidate(ctx context.Context, ns string, horizon time.Duratio
 		r, err := tx.ExecContext(ctx, s.db.Rebind(`
 			DELETE FROM memories WHERE namespace_id = $1 AND created_at < $2 AND EXISTS (
 			    SELECT 1 FROM memories m2 WHERE m2.namespace_id = memories.namespace_id
-			      AND m2.key = memories.key AND m2.created_at > memories.created_at)`),
+			      AND m2.key = memories.key AND m2.created_at >= memories.created_at
+			      AND (m2.created_at > memories.created_at OR m2.id > memories.id))`),
 			nsID, cutoff)
 		if err != nil {
 			return fmt.Errorf("compact superseded: %w", err)
@@ -56,7 +57,8 @@ func (s *Store) Consolidate(ctx context.Context, ns string, horizon time.Duratio
 		r, err = tx.ExecContext(ctx, s.db.Rebind(`
 			DELETE FROM memories WHERE namespace_id = $1 AND action = 'tombstone' AND created_at < $2
 			  AND NOT EXISTS (SELECT 1 FROM memories m2 WHERE m2.namespace_id = memories.namespace_id
-			      AND m2.key = memories.key AND m2.created_at > memories.created_at)`),
+			      AND m2.key = memories.key AND m2.created_at >= memories.created_at
+			      AND (m2.created_at > memories.created_at OR m2.id > memories.id))`),
 			nsID, cutoff)
 		if err != nil {
 			return fmt.Errorf("compact tombstones: %w", err)

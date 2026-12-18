@@ -2,6 +2,7 @@ package memory
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -237,5 +238,96 @@ func TestTypedEntityAcceptsRevisionIDCitations(t *testing.T) {
 	}
 	if !saw {
 		t.Fatalf("/f1 must mention /entities/service/mercury: %v", links)
+	}
+}
+
+func TestTypedEntityReusesStoredEmbeddingOnProvenanceUpdate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	rec := &recordingEmbedder{dims: 3}
+	s.SetEmbedder(rec)
+	ex := &structuredFake{structured: []ExtractedEntity{{Name: "Mercury", Type: "service", SourceFacts: []string{"/f1"}}}}
+	s.SetEntityExtractor(ex)
+
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/f1", Body: "Mercury first"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrichEntities(ctx, "ns", "/f1"); err != nil {
+		t.Fatal(err)
+	}
+	// First enrichment creates and embeds /entities/service/mercury once.
+	entCalls := 0
+	for _, in := range rec.inputs {
+		if strings.Contains(in, "/entities/service/mercury") {
+			entCalls++
+		}
+	}
+	if entCalls != 1 {
+		t.Fatalf("initial entity embed calls = %d, want 1 (%v)", entCalls, rec.inputs)
+	}
+
+	// Second mention from /f2 updates /entities/service/mercury's provenance & mention_count
+	// with unchanged body/key: must reuse the stored embedding, zero new entity Embed calls.
+	rec.inputs = nil
+	ex.structured = []ExtractedEntity{{Name: "Mercury", Type: "service", SourceFacts: []string{"/f2"}}}
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/f2", Body: "Mercury second"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrichEntities(ctx, "ns", "/f2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range rec.inputs {
+		if strings.Contains(in, "/entities/service/mercury") {
+			t.Fatalf("redundant entity re-embedding on unchanged body/key: %v", rec.inputs)
+		}
+	}
+}
+
+func TestTypedEntityCapsSourceFactsGrowth(t *testing.T) {
+	s, db, _ := newTest(t)
+	ctx := t.Context()
+	ex := &structuredFake{structured: []ExtractedEntity{{Name: "Mercury", Type: "service", SourceFacts: []string{"/f1"}}}}
+	s.SetEntityExtractor(ex)
+
+	// Seed entity with maxEntitySourceFacts prior revisions already in source_facts.
+	prior := make([]string, maxEntitySourceFacts)
+	for i := range prior {
+		prior[i] = fmt.Sprintf("rev-%04d", i)
+	}
+	if _, err := s.Write(ctx, WriteInput{
+		Namespace: "ns", Key: "/entities/service/mercury", Body: "Mercury",
+		Attributes: map[string]any{"entity_type": "service", "mention_count": float64(1), "source_facts": prior},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/f1", Body: "Mercury initial"}); err != nil {
+		t.Fatal(err)
+	}
+	// First enrich on /f1 is a new source key, so mention_count increments and source_facts stays capped.
+	if _, err := s.EnrichEntities(ctx, "ns", "/f1"); err != nil {
+		t.Fatal(err)
+	}
+	ent := entityAttr(t, s, ctx, "ns", "/entities/service/mercury")
+	if got := attrStrings(ent, "source_facts"); len(got) != maxEntitySourceFacts {
+		t.Fatalf("len(source_facts) = %d, want %d", len(got), maxEntitySourceFacts)
+	}
+
+	var revsBefore int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE key = '/entities/service/mercury'`).Scan(&revsBefore); err != nil {
+		t.Fatal(err)
+	}
+	// Subsequent revision of the already-linked /f1 key at cap must skip redundant entity row churn.
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/f1", Body: "Mercury edited again"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrichEntities(ctx, "ns", "/f1"); err != nil {
+		t.Fatal(err)
+	}
+	var revsAfter int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE key = '/entities/service/mercury'`).Scan(&revsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if revsAfter != revsBefore {
+		t.Fatalf("entity revisions grew from %d to %d on already-linked source rewrite at cap", revsBefore, revsAfter)
 	}
 }

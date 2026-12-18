@@ -3,6 +3,7 @@ package hookcli
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -426,7 +427,7 @@ func TestConnectQuotesPunkPathWithSpaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `\"` + punkPath + `\" hook --url http://localhost:9090`
+	want := `'` + punkPath + `' hook --url http://localhost:9090`
 	if !strings.Contains(string(raw), want) {
 		t.Fatalf("expected quoted punk path in command, got: %s", raw)
 	}
@@ -468,5 +469,68 @@ func TestConnectRelocatedBinaryReplacesStaleGroup(t *testing.T) {
 		if strings.Contains(s, "/old/bin/punk") {
 			t.Fatalf("%s: expected old path removed: %s", ev, s)
 		}
+	}
+}
+
+func TestConnectShellQuotingAndReconnect(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	punkDir := filepath.Join(dir, "dir ' $(id);x")
+	if err := os.MkdirAll(punkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	punkPath := filepath.Join(punkDir, "punk")
+	serverURL := "http://host.test:9090/a'b;touch pwn;$(id)"
+	ns := "ns ' $(id);echo"
+
+	changed, err := ConnectClaudeCodeWake(path, punkPath, serverURL, ns)
+	if err != nil || !changed {
+		t.Fatalf("connect: changed=%v err=%v", changed, err)
+	}
+	// Reconnect must match single-quoted entries and stay idempotent.
+	changed, err = ConnectClaudeCodeWake(path, punkPath, serverURL, ns)
+	if err != nil || changed {
+		t.Fatalf("reconnect: changed=%v err=%v", changed, err)
+	}
+
+	// Verify exact quoting via real POSIX sh execution if available.
+	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+	if err := os.WriteFile(punkPath, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	capture := punkHookCommandFrom(punkPath, serverURL, ns, "claude-code")
+	inbox := punkInboxHookCommand(punkPath, "claude-code", "context", "", serverURL, ns)
+	wake := punkWakeHookCommand(punkPath, "claude-code", "ensure", serverURL, ns)
+	for name, cmdStr := range map[string]string{"capture": capture, "inbox": inbox, "wake": wake} {
+		if !strings.Contains(cmdStr, ShellQuote(serverURL)) || !strings.Contains(cmdStr, ShellQuote(ns)) {
+			t.Fatalf("%s not quoted: %q", name, cmdStr)
+		}
+		out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s sh -c failed: %v\n%s", name, err, out)
+		}
+		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+		var gotURL, gotNS string
+		for i := 0; i+1 < len(lines); i++ {
+			if lines[i] == "--url" {
+				gotURL = lines[i+1]
+			}
+			if lines[i] == "--ns" {
+				gotNS = lines[i+1]
+			}
+		}
+		if gotURL != serverURL || gotNS != ns {
+			t.Fatalf("%s argv roundtrip mismatch: url=%q ns=%q (raw=%q)", name, gotURL, gotNS, out)
+		}
+	}
+
+	// Relocated binary replaces stale single-quoted entries cleanly.
+	if _, err := ConnectClaudeCodeWake(path, "/new/bin/punk", "http://localhost:9090", "clean"); err != nil {
+		t.Fatal(err)
+	}
+	hooks := readSettings(t, path)["hooks"].(map[string]any)
+	rawStop, _ := json.Marshal(hooks["Stop"])
+	if strings.Contains(string(rawStop), "touch pwn") {
+		t.Fatalf("stale single-quoted entries survived relocation: %s", rawStop)
 	}
 }

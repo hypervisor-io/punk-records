@@ -23,6 +23,11 @@ type Ledger struct {
 	// Notify fires after a committed status change (nil = disabled).
 	// Consumers: MCP resource subscriptions, later the outbox tailer.
 	Notify func(taskID, status string)
+
+	// reapPreTxHook is a test-only injection point inside ReapExpired,
+	// invoked between the candidate SELECT and the per-task transition
+	// transaction. Nil in production.
+	reapPreTxHook func(ctx context.Context, taskID string) error
 }
 
 func (l *Ledger) notify(taskID, status string) {
@@ -119,7 +124,7 @@ func (l *Ledger) Submit(ctx context.Context, in SubmitInput) (*Task, bool, error
 		if err != nil {
 			return err
 		}
-		return l.appendTx(ctx, tx, t.ID, EventSubmitted, in.Actor, map[string]any{
+		return l.AppendTx(ctx, tx, t.ID, EventSubmitted, in.Actor, map[string]any{
 			"source": in.Source, "external_ref": in.ExternalRef, "kind": in.Kind,
 		})
 	})
@@ -165,7 +170,10 @@ func (l *Ledger) nextSeq(ctx context.Context, tx *sql.Tx, taskID string) (int64,
 	return seq, err
 }
 
-func (l *Ledger) appendTx(ctx context.Context, tx *sql.Tx, taskID, typ, actor string, payload any) error {
+// AppendTx joins the caller's transaction when a domain change and
+// its audit event must commit together. Sequence assignment and task
+// locking are identical to Append.
+func (l *Ledger) AppendTx(ctx context.Context, tx *sql.Tx, taskID, typ, actor string, payload any) error {
 	_, err := l.appendTxSeq(ctx, tx, taskID, typ, actor, payload)
 	return err
 }
@@ -382,7 +390,7 @@ func (l *Ledger) SetStatus(ctx context.Context, taskID, to, actor, reason string
 			to, store.TimeToDB(l.now()), taskID); err != nil {
 			return err
 		}
-		return l.appendTx(ctx, tx, taskID, EventStatusChange, actor,
+		return l.AppendTx(ctx, tx, taskID, EventStatusChange, actor,
 			StatusChangePayload{From: from, To: to, Reason: reason})
 	})
 	if err == nil {
@@ -415,7 +423,7 @@ func (l *Ledger) Claim(ctx context.Context, taskID, agent string, versionID int6
 			store.TimeToDB(now), store.TimeToDB(now.Add(lease)), taskID); err != nil {
 			return err
 		}
-		return l.appendTx(ctx, tx, taskID, EventStatusChange, "agent:"+agent,
+		return l.AppendTx(ctx, tx, taskID, EventStatusChange, "agent:"+agent,
 			StatusChangePayload{From: from, To: StatusWorking, Reason: "claimed"})
 	})
 	if err == nil {
@@ -473,25 +481,43 @@ func (l *Ledger) ReapExpired(ctx context.Context) (int, error) {
 	}
 	n := 0
 	for _, id := range ids {
+		if l.reapPreTxHook != nil {
+			if err := l.reapPreTxHook(ctx, id); err != nil {
+				return n, err
+			}
+		}
+		reaped := false
 		err := l.db.WithTx(ctx, func(tx *sql.Tx) error {
-			if err := l.appendTx(ctx, tx, id, EventError, "system",
+			now := store.TimeToDB(l.now())
+			res, err := tx.ExecContext(ctx, l.db.Rebind(`
+				UPDATE tasks SET status = 'submitted', lease_expires_at = NULL, updated_at = $1
+				WHERE id = $2 AND status = 'working' AND lease_expires_at IS NOT NULL AND lease_expires_at < $1`),
+				now, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
+				return nil
+			}
+			reaped = true
+			if err := l.AppendTx(ctx, tx, id, EventError, "system",
 				map[string]string{"error": "lease expired, requeued"}); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, l.db.Rebind(`
-				UPDATE tasks SET status = 'submitted', lease_expires_at = NULL, updated_at = $1
-				WHERE id = $2 AND status = 'working'`),
-				store.TimeToDB(l.now()), id); err != nil {
-				return err
-			}
-			return l.appendTx(ctx, tx, id, EventStatusChange, "system",
+			return l.AppendTx(ctx, tx, id, EventStatusChange, "system",
 				StatusChangePayload{From: StatusWorking, To: StatusSubmitted, Reason: "lease expired"})
 		})
 		if err != nil {
 			return n, err
 		}
-		l.notify(id, StatusSubmitted)
-		n++
+		if reaped {
+			l.notify(id, StatusSubmitted)
+			n++
+		}
 	}
 	return n, nil
 }
@@ -504,7 +530,7 @@ func (l *Ledger) AssignAgent(ctx context.Context, taskID, agent string, versionI
 			agent, versionID, store.TimeToDB(l.now()), taskID); err != nil {
 			return err
 		}
-		return l.appendTx(ctx, tx, taskID, EventRouted, actor, decision)
+		return l.AppendTx(ctx, tx, taskID, EventRouted, actor, decision)
 	})
 }
 

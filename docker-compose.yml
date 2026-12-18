@@ -3,8 +3,14 @@ services:
     build: .
     ports:
       - "127.0.0.1:9090:9090"
+    networks:
+      - punk-net
     environment:
       PUNK_DB_DSN: /data/punk.db
+      PUNK_HTTP_TRUSTED_PROXIES: ${PUNK_HTTP_TRUSTED_PROXIES:-172.28.0.0/24}
+      # For central multi-tenant deployments, also enable deny-by-default authz
+      # (or mount ./deploy/central.yaml:/app/config.yaml:ro):
+      # PUNK_AUTHZ_ENFORCEMENT: deny
       # PUNK_AI_ENABLED: "true"
       # PUNK_LLM_KEY: ...
       # PUNK_INCIDENT_MCP_TOKEN: ...   # token for an external MCP tool server
@@ -24,14 +30,27 @@ services:
     ports:
       - "443:443"
       - "80:80"
+    networks:
+      - punk-net
+    # Compose interpolates every profile, including inactive ones. Only
+    # the central proxy needs a domain, so check it inside that container.
     environment:
-      PUNK_DOMAIN: ${PUNK_DOMAIN:?set PUNK_DOMAIN to the public hostname}
+      PUNK_DOMAIN: ${PUNK_DOMAIN:-}
+    entrypoint: ["/bin/sh", "/etc/caddy/punk-entrypoint.sh"]
     volumes:
+      - ./deploy/caddy-entrypoint.sh:/etc/caddy/punk-entrypoint.sh:ro
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
     depends_on:
       punk:
         condition: service_healthy
+
+networks:
+  punk-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   punk-data:

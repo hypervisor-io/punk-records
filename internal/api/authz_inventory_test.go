@@ -85,6 +85,10 @@ var routePermissionInventory = map[string]string{
 	"GET /v1/namespaces":                         classAggregate,
 	"GET /v1/overview":                           classAggregate,
 	"GET /v1/session":                            classGlobal,
+	"GET /v1/namespaces/{ns}/memories/explore":   classNSPath,
+	"GET /v1/namespaces/{ns}/memories/detail":    classNSPath,
+	"GET /v1/namespaces/{ns}/memories/quality":   classNSPath,
+	"GET /v1/namespaces/{ns}/handoffs":           classNSPath,
 	"GET /v1/namespaces/{ns}/recent":             classNSPath,
 	"POST /v1/namespaces/{ns}/memories":          classNSPath,
 	"GET /v1/namespaces/{ns}/memories":           classNSPath,
@@ -119,14 +123,15 @@ var routePermissionInventory = map[string]string{
 	"GET /v1/agent/namespace":                       classDiagnostic,
 	"GET /v1/brain/snapshot":                        classAggregate,
 	"GET /v1/brain/events":                          classAggregate,
-	"POST /v1/tasks/":                               classGlobal,
+	"POST /v1/tasks/":                               classNSResolved,
 	"GET /v1/tasks/":                                classGlobal,
 	"GET /v1/tasks/{id}":                            classGlobal,
 	"POST /v1/tasks/{id}/cancel":                    classGlobal,
 	"POST /v1/tasks/{id}/requeue":                   classGlobal,
 	"GET /v1/tasks/{id}/proposals":                  classGlobal,
 	"POST /v1/a2a":                                  classGlobal,
-	"POST /v1/intake/webhook":                       classGlobal,
+	"POST /v1/intake/webhook":                       classNSResolved,
+	"POST /v1/proposals/{id}/corrections":           classGlobal,
 	"PATCH /v1/proposals/{id}":                      classGlobal,
 	"GET /v1/proposals":                             classGlobal,
 	"GET /v1/agents":                                classGlobal,
@@ -195,6 +200,7 @@ func inventoryServer(t *testing.T, enforce bool) (*Server, *Keys, *authz.Authori
 	s.MountPipeline()
 	s.MountAgentCard("vtest")
 	s.MountMCP(http.NotFoundHandler())
+	t.Cleanup(s.Close)
 	return s, keys, az
 }
 
@@ -244,6 +250,8 @@ func TestRouteInventoryEnforcedClasses(t *testing.T) {
 		"POST /v1/namespaces/{ns}/memories":          `{"key":"/k","body":"v"}`,
 		"POST /v1/namespaces/{ns}/tasks/{id}/status": `{"state":"done","summary":"x"}`,
 		"POST /v1/agent/hooks":                       `{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/work/ns-b","source":"startup"}`,
+		"POST /v1/tasks/":                            `{"source":"ns-b","kind":"investigate"}`,
+		"POST /v1/intake/webhook":                    `{"source":"ns-b","external_ref":"ext-1","kind":"investigate"}`,
 	}
 	// query strings that steer resolved-namespace routes to B
 	queries := map[string]string{

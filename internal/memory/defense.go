@@ -5,8 +5,11 @@
 package memory
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"regexp"
+	"strings"
 )
 
 // ErrSensitiveContent is returned by Write in block mode.
@@ -100,4 +103,30 @@ func (s *Store) defenseMode(ns string) string {
 		return m
 	}
 	return s.defense
+}
+
+type defenseAudit struct {
+	labels, fingerprints []string
+	blocked              bool
+}
+
+// defendBody is shared by ordinary writes and transfers. Callers must
+// discard the original text (and derived embeddings) on a match.
+func (s *Store) defendBody(ns, body string) (string, defenseAudit) {
+	mode := s.defenseMode(ns)
+	if mode != "redact" && mode != "block" {
+		return body, defenseAudit{}
+	}
+	clean, labels, fingerprints := ScrubAudited(body)
+	return clean, defenseAudit{labels, fingerprints, mode == "block" && len(labels) != 0}
+}
+
+func (s *Store) auditDefenseTx(ctx context.Context, tx *sql.Tx, ns, key string, audit defenseAudit) error {
+	if len(audit.labels) == 0 {
+		return nil
+	}
+	return s.outboxTx(ctx, tx, "defense", ns+":"+key, map[string]any{
+		"namespace": ns, "key": key,
+		"labels": strings.Join(audit.labels, ","), "fingerprints": strings.Join(audit.fingerprints, ","),
+	})
 }

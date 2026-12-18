@@ -127,3 +127,106 @@ func TestMemberExpiryMaintenanceEntrypoint(t *testing.T) {
 		t.Fatalf("enabled expiry = %+v %v, want only fresh kept", members, err)
 	}
 }
+
+func TestRetentionSweepsOutboxClaimsPipelineAndArchives(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open("sqlite", filepath.Join(t.TempDir(), "retention-all.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.MigrateUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 9, 25, 0, 0, 0, 0, time.UTC)
+	reg := region.New(db, func() time.Time { return now })
+	mem := memory.New(db, func() time.Time { return now })
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. Outbox: old delivered (deleted), recent delivered (kept), old undelivered (kept).
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO memory_outbox (kind, key, payload, created_at, delivered_at) VALUES
+		('memory', 'ns:/old-del', '{}', $1, $2),
+		('memory', 'ns:/recent-del', '{}', $1, $3),
+		('memory', 'ns:/undelivered', '{}', $1, NULL)`),
+		store.TimeToDB(now.Add(-48*time.Hour)),
+		store.TimeToDB(now.Add(-25*time.Hour)),
+		store.TimeToDB(now.Add(-1*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Work claims: old released (deleted), recent released (kept), active (kept).
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO work_claims (namespace, key, holder, claimed_at, expires_at, released_at) VALUES
+		('ns', '/old-rel', 'a1', $1, $2, $3),
+		('ns', '/recent-rel', 'a1', $1, $2, $4),
+		('ns', '/active', 'a1', $1, $5, NULL)`),
+		store.TimeToDB(now.Add(-10*24*time.Hour)),
+		store.TimeToDB(now.Add(-9*24*time.Hour)),
+		store.TimeToDB(now.Add(-8*24*time.Hour)),
+		store.TimeToDB(now.Add(-2*24*time.Hour)),
+		store.TimeToDB(now.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Pipeline runs: old terminal (deleted), recent terminal (kept), old pending/running (kept).
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO memory_pipeline_runs
+			(namespace, stage, stage_version, source_key, source_revision, status, created_at, finished_at) VALUES
+		('ns', 'embed_link', 1, '/k1', 'r1', 'succeeded', $1, $2),
+		('ns', 'embed_link', 1, '/k2', 'r2', 'failed', $1, $2),
+		('ns', 'embed_link', 1, '/k3', 'r3', 'superseded', $1, $2),
+		('ns', 'embed_link', 1, '/k4', 'r4', 'succeeded', $1, $3),
+		('ns', 'embed_link', 1, '/k5', 'r5', 'pending', $1, NULL),
+		('ns', 'embed_link', 1, '/k6', 'r6', 'running', $1, NULL)`),
+		store.TimeToDB(now.Add(-10*24*time.Hour)),
+		store.TimeToDB(now.Add(-8*24*time.Hour)),
+		store.TimeToDB(now.Add(-2*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Archived messages in an archive namespace not registered in regions.
+	for _, a := range []string{"a", "b"} {
+		if err := reg.Register(ctx, "proj", a, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldArchMsg, err := reg.SendMessage(ctx, region.MessageInput{Namespace: "proj", Sender: "a", Recipient: "b", Body: "old archived"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recentArchMsg, err := reg.SendMessage(ctx, region.MessageInput{Namespace: "proj", Sender: "a", Recipient: "b", Body: "recent archived"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.AckMessages(ctx, "proj", "b", []string{oldArchMsg.ID, recentArchMsg.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ArchiveReadMessages(ctx, "proj", "proj-archive-20260925"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, db.Rebind(`UPDATE agent_messages SET acked_at=$1 WHERE id=$2`),
+		store.TimeToDB(now.Add(-31*24*time.Hour)), oldArchMsg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, db.Rebind(`UPDATE agent_messages SET acked_at=$1 WHERE id=$2`),
+		store.TimeToDB(now.Add(-5*24*time.Hour)), recentArchMsg.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	runRetentionSweeps(ctx, log, mem, reg, 0, 0)
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memory_outbox`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("outbox remaining = %d %v, want 2 (/recent-del, /undelivered)", count, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM work_claims`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("claims remaining = %d %v, want 2 (/recent-rel, /active)", count, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memory_pipeline_runs`).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("pipeline runs remaining = %d %v, want 3 (recent succeeded, pending, running)", count, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM agent_messages WHERE namespace='proj-archive-20260925'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("archive messages remaining = %d %v, want 1 (recent archived)", count, err)
+	}
+}

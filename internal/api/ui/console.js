@@ -5,7 +5,7 @@
 // Single-file vanilla JS app. Views are plain functions registered in
 // the VIEWS map at the bottom of this file; each view mounts its own
 // static skeleton once into #view and refresh()es its data portions on
-// tab switch and on the 5s poll, so controls inside a view (selects,
+// tab switch, live events and periodic checks, so controls inside a view (selects,
 // filters, the open task ledger) keep their state while another view is
 // showing. localStorage key `amk` (bearer token) is shared with the
 // brain view (internal/api/ui/brain.js reads only that key and has no
@@ -31,7 +31,7 @@ async function api(path, opts) {
     // the login screen instead of every view rendering the same error.
     showLogin('Your API key was rejected. Sign in again.');
   }
-  if (!r.ok) throw new Error(path + ': ' + r.status + ' ' + await r.text());
+  if (!r.ok) throw Object.assign(new Error(path + ': ' + r.status + ' ' + await r.text()), {status:r.status});
   return r.json();
 }
 
@@ -40,7 +40,7 @@ async function api(path, opts) {
 // open, keyless server) is confirmed against an authenticated route.
 // ---------------------------------------------------------------------
 
-let authed = false;
+let authed = false, sessionEnded = false;
 
 // probeAuth reports the HTTP status an authenticated route answers with
 // for the given key (empty key = no Authorization header). /v1/session
@@ -66,7 +66,22 @@ function loginError(msg) {
 }
 
 function showLogin(msg) {
+  if (authed) {
+    sessionEnded = true;
+    localStorage.removeItem('amk');
+    closeRail();
+    ++memSeq;
+    ++boardSeq;
+    ++modalSeq;
+    reviewQueue.clear();
+  }
   authed = false;
+  stopConsoleStream();
+  ++inspectSeq;
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  $('#loginOpen').classList.add('hidden');
+  $('#loginOpen').classList.remove('flex');
+  $('#loginSubmit').classList.remove('secondary-login');
   $('#loginSubmit').disabled = false;
   $('#loginSubmit').textContent = 'Sign in';
   if (VIEWS[current] && VIEWS[current].leave) VIEWS[current].leave();
@@ -79,6 +94,9 @@ function showLogin(msg) {
 }
 
 function enterApp() {
+  // Start a new document after a credential change. Hidden panels and
+  // in-flight requests from the previous account must never reappear.
+  if (sessionEnded) { location.reload(); return; }
   authed = true;
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
@@ -86,7 +104,9 @@ function enterApp() {
   loginError('');
   namespaces = null;
   overviewMissing = false;
+  overview = null;
   refreshAll();
+  startConsoleStream();
 }
 
 async function boot() {
@@ -98,6 +118,7 @@ async function boot() {
     // stated, not silently assumed.
     if (saved) { enterApp(); return; }
     showLogin('');
+    $('#loginSubmit').classList.add('secondary-login');
     $('#loginOpen').classList.remove('hidden');
     $('#loginOpen').classList.add('flex');
     return;
@@ -133,8 +154,10 @@ $('#loginContinue').addEventListener('click', () => {
 
 $('#signOut').addEventListener('click', () => {
   localStorage.removeItem('amk');
-  showLogin('');
-  boot();
+  location.reload();
+});
+window.addEventListener?.('storage', e => {
+  if (e.key === 'amk' || e.key === null) location.reload();
 });
 
 // Colour reinforces the state word, it never replaces it (design plan
@@ -187,17 +210,22 @@ function pageStep(kind, dir, total) {
   pageOffset[kind] = Math.min(max, Math.max(0, pageOffset[kind] + dir * PAGE_SIZE));
 }
 
-function setNS(name) {
+function setNS(name, refresh = true) {
   ns = name;
+  ++inspectSeq;
+  ++modalSeq;
+  ++memSeq;
+  ++boardSeq;
+  $('#memQuery').value = '';
   localStorage.setItem('ns', name);
   pageOffset.board = 0;
   kanbanShown = {};
   boardTasks = new Map();
-  memWanted = MEM_PAGE;
+  memOffset = 0;
   diagUnsupported = false; // probe the diagnostics route once for the newly selected namespace
   renderNamespaces();
   closeRail();
-  refreshCurrent();
+  if (refresh) refreshCurrent();
 }
 
 // The rail is fed by GET /v1/overview (activity-sorted, with liveness and
@@ -232,10 +260,32 @@ function nsIsIdle(n) {
   return !t || Date.now() - t > IDLE_DAYS * 86400000;
 }
 
+// Keep fresher board counts only for the lifetime of this overview
+// snapshot. Reapply to authorized rows only, including their totals.
+const boardCounts = new Map();
+function applyBoardCounts(name, counts) {
+  const row = namespaces?.find(n => n.name === name);
+  if (!row || counts.total === undefined) return;
+  if (overview?.totals) {
+    const previous = row.tasks || 0;
+    overview.totals.tasks += counts.total - previous;
+    overview.totals.tasks_open += counts.total - counts.done - previous + (row.task_counts?.done || 0);
+  }
+  row.tasks = counts.total;
+  row.task_counts = counts;
+  boardCounts.set(name, counts);
+}
+
 async function loadOverview() {
   if (overviewMissing) return null;
   try {
-    overview = await api('/v1/overview');
+    const result = await api('/v1/overview');
+    if (!authed) return null;
+    if (!result.now || result.now !== overview?.now) boardCounts.clear();
+    overview = result;
+    namespaces = overview.namespaces || [];
+    for (const [name, counts] of boardCounts) applyBoardCounts(name, counts);
+    renderRuntimeBadge();
     markRefresh('');
     return overview;
   } catch (e) {
@@ -280,14 +330,31 @@ function renderPulse() {
     return;
   }
   if (!lastRefreshOK) return;
+  const stamp = Date.parse(overview && overview.now) || lastRefreshOK;
   const secs = Math.max(0, Math.round((Date.now() - lastRefreshOK) / 1000));
-  dot.className = 'dot bg-live' + (secs < 6 ? ' live-dot' : '');
-  // At most "updated 59s ago": #pulse has a fixed width so the centred
-  // namespace label never shifts as this text changes.
-  text.textContent = secs < 2 ? 'live' : 'updated ' + (secs < 60 ? secs + 's' : Math.min(99, Math.floor(secs / 60)) + 'm') + ' ago';
-  $('#pulse').title = 'last refresh ' + new Date(lastRefreshOK).toLocaleTimeString();
+  const age = Math.max(0, Math.round((Date.now() - stamp) / 1000));
+  const live = consoleLive && secs < 35;
+  dot.className = 'dot ' + (live ? 'bg-live live-dot' : 'bg-wait');
+  text.textContent = (live ? 'Live' : 'Polling') + ' · ' + (age < 60 ? age + 's' : Math.floor(age / 60) + 'm');
+  $('#pulse').title = 'Overview snapshot ' + new Date(stamp).toLocaleString() + ' · last check ' + new Date(lastRefreshOK).toLocaleTimeString();
 }
 setInterval(renderPulse, 1000);
+
+// Preserve keyboard position across rerenders of repeated controls.
+function replaceRows(root, html) {
+  if (root.innerHTML === html) return;
+  const active = document.activeElement;
+  const focus = active && root.contains(active) ? Object.entries(active.dataset) : [];
+  const scroller = root.querySelector('.kanban') || root;
+  const left = scroller.scrollLeft;
+  root.innerHTML = html;
+  if (focus.length) {
+    const next = $$('button', root).find(b => focus.every(([k,v]) => b.dataset[k] === v));
+    if (next) next.focus({preventScroll:true});
+  }
+  const after = root.querySelector('.kanban') || root;
+  after.scrollLeft = left;
+}
 
 function renderNamespaces() {
   const q = $('#nsFilter').value.trim().toLowerCase();
@@ -302,7 +369,7 @@ function renderNamespaces() {
   if (sel0 && !shown.includes(sel0)) shown.push(sel0);
   const more = list.length - shown.length;
 
-  $('#nsList').innerHTML = (shown.length
+  replaceRows($('#nsList'), (shown.length
     ? shown.map(n => {
         const live = (n.members_live || 0) > 0, recent = (n.members_recent || 0) > 0;
         const dot = live ? '<span class="dot live-dot bg-live" title="agent listening"></span>'
@@ -321,12 +388,16 @@ function renderNamespaces() {
       }).join('')
     : '<div class="empty-state">no namespaces</div>') +
     (more > 0 ? `<button type="button" class="btn mx-2 my-2" data-rail-more>show ${Math.min(more, RAIL_PAGE)} more of ${more}</button>` : '') +
-    (hidden && !q ? `<div class="px-2 py-2 text-xs text-dim">${hidden} idle or archived namespace${hidden === 1 ? '' : 's'} hidden</div>` : '');
+    (hidden && !q ? `<div class="px-2 py-2 text-xs text-dim">${hidden} idle or archived namespace${hidden === 1 ? '' : 's'} hidden</div>` : ''));
 
   const sel = $('#nsSelect');
   sel.innerHTML = (namespaces || []).map(n => `<option value="${esc(n.name)}"${n.name === ns ? ' selected' : ''}>${esc(n.name)}</option>`).join('')
     || '<option value="">no namespaces</option>';
   $('#nsLabelName').textContent = ns || 'none';
+  const example = ns || 'your project namespace';
+  $('#exampleNamespace').textContent = example;
+  $('#writePrompt').textContent = 'In Punk namespace ' + example + ', remember “Test rollout starts with billing” under a new key in /decisions/. Tell me the key.';
+  $('#recallPrompt').textContent = 'Search Punk namespace ' + example + ' for “test rollout”. Which service goes first? Quote the source key and author.';
 }
 
 $('#nsFilter').addEventListener('input', () => { railShown = RAIL_PAGE; renderNamespaces(); });
@@ -355,23 +426,27 @@ async function loadNamespacesAndRefresh() {
 }
 
 // Drawer (rail below 1024px), opened from the top bar hamburger.
-function openRail() {
-  $('#rail').classList.remove('-translate-x-full');
-  $('#railScrim').classList.remove('hidden');
-  $('#railToggle').setAttribute('aria-expanded', 'true');
+function syncRail(open, restore = false) {
+  const narrow = window.innerWidth < 1024;
+  const drawer = narrow && open;
+  $('#rail').inert = narrow && !drawer;
+  $('#rail').classList.toggle('-translate-x-full', !drawer);
+  $('#railScrim').classList.toggle('hidden', !drawer);
+  $('#railToggle').setAttribute('aria-expanded', String(drawer));
+  for (const id of ['#topbar', '#main', '#bottombar']) $(id).inert = drawer;
+  if (drawer) $('#nsFilter').focus();
+  else if (restore && narrow) $('#railToggle').focus();
 }
-function closeRail() {
-  if (window.innerWidth >= 1024) return;
-  $('#rail').classList.add('-translate-x-full');
-  $('#railScrim').classList.add('hidden');
-  $('#railToggle').setAttribute('aria-expanded', 'false');
-}
-$('#railToggle').addEventListener('click', () => {
-  $('#rail').classList.contains('-translate-x-full') ? openRail() : closeRail();
-});
+function openRail() { syncRail(true); }
+function closeRail() { syncRail(false, $('#railToggle').getAttribute?.('aria-expanded') === 'true'); }
+$('#railToggle').addEventListener('click', openRail);
 $('#railScrim').addEventListener('click', closeRail);
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeRail(); });
-
+$('#railClose').addEventListener('click', closeRail);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#railToggle').getAttribute('aria-expanded') === 'true') closeRail();
+});
+window.matchMedia('(min-width: 1024px)').addEventListener?.('change', closeRail);
+syncRail(false);
 
 // ---------------------------------------------------------------------
 // Overview view: server-wide coordination picture from /v1/overview.
@@ -405,13 +480,72 @@ function taskBar(tc, total) {
   </div>`;
 }
 
+// Keep the demo independent of the operator's server and credentials.
+function setupHTML() {
+  const clients = ['claude-code', 'codex', 'cursor', 'opencode', 'pi', 'antigravity', 'copilot', 'hermes', 'openclaw', 'cline'];
+  return `<details id="setup" class="setup panel mb-4">
+    <summary><strong>Connect an agent</strong><span class="text-xs text-dim">Try a handoff or check your connection</span></summary>
+    <div class="setup-steps">
+      <div><h3>1. Try a handoff</h3>
+        <p>Run two scripted workers locally. They share a decision, claim work and pass a task to review in a temporary database.</p>
+        <div class="command"><code id="demoCmd">punk demo</code><button class="btn" data-copy="demoCmd">Copy</button></div>
+      </div>
+      <div><h3>2. Connect from your project</h3>
+        <label>Client <select id="setupClient" class="field">${clients.map(c => `<option>${c}</option>`).join('')}</select></label>
+        <div class="command"><code id="connectCmd"></code><button class="btn" data-copy="connectCmd">Copy</button></div>
+        <p>Restart the client after connecting.</p>
+        <details><summary>Using an API key?</summary><p>Run this first, then enter your key on standard input.</p>
+          <div class="command"><code id="loginCmd"></code><button class="btn" data-copy="loginCmd">Copy</button></div>
+        </details>
+      </div>
+      <div><h3>3. Check shared memory</h3>
+        <p>Check the connection and confirm the namespace shown by your client.</p>
+        <div class="command"><code id="doctorCmd"></code><button class="btn" data-copy="doctorCmd">Copy</button></div>
+      </div>
+    </div>
+    <details class="mb-3"><summary>Test a write and recall in <code id="exampleNamespace"></code></summary>
+      <p class="mt-2 text-sm text-dim">Send the first prompt to one agent and the second in a new session. This creates a test record. Open Memory to check its author and history.</p>
+      <div class="command"><code id="writePrompt"></code><button class="btn" data-copy="writePrompt">Copy</button></div>
+      <div class="command"><code id="recallPrompt"></code><button class="btn" data-copy="recallPrompt">Copy</button></div>
+    </details>
+    <p class="text-xs text-dim">The server can index built-in skills before any agents connect. The fact count includes these records.</p>
+  </details>`;
+}
+
+function setupCommands() {
+  const client = $('#setupClient').value;
+  const origin = location.origin;
+  // Only interpolate a URL safe to paste in a shell, never the bearer key.
+  const url = /^https?:\/\/[a-zA-Z0-9.:[\]-]+$/.test(origin) ? ' --url ' + origin : '';
+  $('#loginCmd').textContent = 'punk login' + url + ' --api-key-stdin';
+  $('#connectCmd').textContent = 'punk connect ' + client + ' --verify' + url;
+  $('#doctorCmd').textContent = 'punk doctor ' + client + url;
+}
+document.addEventListener('click', async e => {
+  const button = e.target.closest('[data-copy]');
+  if (!button) return;
+  const source = document.getElementById(button.dataset.copy);
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    button.textContent = 'Copied';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+    button.textContent = 'Select & copy';
+  }
+  setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+});
+
 function mountOverview(el) {
   el.innerHTML = `
     <div id="ovRuntime" class="mb-3 flex flex-wrap items-center gap-2 text-xs"></div>
+    ${setupHTML()}
     <div id="ovTiles" class="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6"></div>
     <div class="mb-2 flex flex-wrap items-center gap-3">
       <h2 class="text-md font-semibold">Namespaces</h2>
-      <input id="ovFilter" type="text" placeholder="filter" class="field w-48">
+      <input id="ovFilter" aria-label="Filter overview" type="text" placeholder="filter" class="field w-48">
       <label class="flex items-center gap-2 text-sm text-dim">
         <input id="ovActiveOnly" type="checkbox" checked class="accent-brand">
         active in the last 7 days
@@ -419,6 +553,9 @@ function mountOverview(el) {
       <span id="ovCount" class="text-xs text-dim"></span>
     </div>
     <div id="ovTable"></div>`;
+  $('#setupClient').addEventListener('change', setupCommands);
+  setupCommands();
+  $('#setup').addEventListener('toggle', e => {localStorage.setItem('punk-setup', e.currentTarget.open ? 'open' : 'closed');});
   $('#ovFilter', el).addEventListener('input', () => { pageOffset.overview = 0; renderOverview(); });
   $('#ovActiveOnly', el).addEventListener('change', () => { pageOffset.overview = 0; renderOverview(); });
 }
@@ -442,6 +579,12 @@ function renderOverview() {
     return;
   }
   const t = overview.totals || {}, rt = overview.runtime || {};
+  const setup = $('#setup');
+  if (!setup.dataset.ready) {
+    const saved = location.hash === '#setup' ? 'open' : localStorage.getItem('punk-setup');
+    setup.open = saved === 'open' || (!saved && !t.members && !t.tasks);
+    setup.dataset.ready = 'true';
+  }
   const flag = (on, label, onWord, offWord) => `<span class="pill ${on ? 'text-live' : 'text-dim'}">${esc(label)} ${on ? onWord : offWord}</span>`;
   $('#ovRuntime').innerHTML = [
     overview.version ? `<span class="pill">punk ${esc(overview.version)}</span>` : '',
@@ -504,7 +647,7 @@ $('#view').addEventListener('click', e => {
 $('#view').addEventListener('click', e => {
   const row = e.target.closest('[data-open-ns]');
   if (!row) return;
-  setNS(row.dataset.openNs);
+  setNS(row.dataset.openNs, false);
   switchView('board');
 });
 
@@ -560,10 +703,10 @@ function memberChipsHTML(members, now) {
 
 function mountMemory(el) {
   el.innerHTML = `
-    <div id="memHeader" class="mb-3"></div>
+    <div class="mb-3 flex flex-wrap items-start justify-between gap-3"><div id="memHeader"></div><button class="btn" data-quality>Memory quality</button></div>
     <div id="memSummary"></div>
     <form id="memSearchForm" class="mb-3 flex flex-wrap items-center gap-2">
-      <input id="memQuery" type="search" placeholder="search this namespace" class="field w-full max-w-md">
+      <input id="memQuery" aria-label="Search this namespace" type="search" placeholder="search this namespace" class="field w-full max-w-md">
       <button type="submit" class="btn">search</button>
       <label class="flex items-center gap-2 text-sm text-dim">
         <input id="memSessions" type="checkbox" class="accent-brand">
@@ -571,11 +714,11 @@ function mountMemory(el) {
       </label>
     </form>
     <div id="memList"></div>`;
-  $('#memSearchForm', el).addEventListener('submit', e => { e.preventDefault(); loadMemory(); });
-  $('#memSessions', el).addEventListener('change', () => { memWanted = MEM_PAGE; loadMemory(); });
+  $('#memSearchForm', el).addEventListener('submit', e => { e.preventDefault(); memOffset = 0; loadMemory(); });
+  $('#memSessions', el).addEventListener('change', () => { memOffset = 0; loadMemory(); });
 }
 
-let memExpanded = new Set();
+
 
 // loadConsolidatedSummary shows a consolidated namespace's
 // /consolidated/summary above the feed, collapsed to its first lines
@@ -588,10 +731,10 @@ async function loadConsolidatedSummary() {
   if (!n || !n.consolidated_at) { el.innerHTML = ''; return; }
   const reqNS = ns;
   try {
-    const d = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/memories?limit=1&prefix=' + encodeURIComponent('/consolidated/summary'));
+    const d = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/memories?limit=20&prefix=' + encodeURIComponent('/consolidated/summary'));
     if (reqNS !== ns) return;
-    const facts = Array.isArray(d) ? d : (d.facts || []);
-    const f = facts.find(x => x.key === '/consolidated/summary');
+    const facts = Array.isArray(d) ? d : (d.facts || d.memories || []);
+    const f = exactFact(facts, '/consolidated/summary');
     if (!f) { el.innerHTML = ''; return; }
     const body = String(f.body || '');
     const long = body.split('\n').length > 12;
@@ -607,79 +750,154 @@ async function loadConsolidatedSummary() {
       ${long ? `<button type="button" class="mt-2 text-xs text-dim hover:text-brand" data-mem-summary>${memSummaryOpen ? 'show less' : 'show all'}</button>` : ''}
     </div>`;
   } catch (e) {
+    if (reqNS !== ns) return;
     el.innerHTML = '';
   }
 }
 
-// The recent feed loads MEM_PAGE rows at a time; "load more" raises
-// memWanted and the 5s poll re-reads the same depth, a page per request
-// (the server caps a page at 200).
-const MEM_PAGE = 60;
-let memWanted = MEM_PAGE;
-let memHasMore = false;
-
-async function loadRecent(name, sessions) {
-  const out = [];
-  while (out.length < memWanted) {
-    const want = Math.min(200, memWanted - out.length);
-    const d = await api('/v1/namespaces/' + encodeURIComponent(name) + '/recent?limit=' + want + '&offset=' + out.length + (sessions ? '&sessions=1' : ''));
-    const page = d.facts || [];
-    out.push(...page);
-    if (page.length < want) { memHasMore = false; return out; }
-  }
-  memHasMore = true;
-  return out;
-}
+const MEM_PAGE = 50;
+let memOffset = 0, memSeq = 0;
+const nsPath = () => '/v1/namespaces/' + encodeURIComponent(ns);
 
 async function loadMemory() {
   if (!$('#memList')) return;
-  if (!namespaces) { try { await loadNamespaces(); } catch (e) { /* header falls back to the name */ } }
-  if (!ns) { $('#memHeader').innerHTML = ''; $('#memList').innerHTML = '<div class="empty-state">no namespace selected</div>'; return; }
+  const reqNS = ns, ticket = ++memSeq;
+  if (!ns) {
+    $('#memHeader').innerHTML = $('#memSummary').innerHTML = '';
+    $('#memList').innerHTML = '<div class="empty-state">Choose a namespace to inspect memory.</div>';
+    return;
+  }
   $('#memHeader').innerHTML = nsHeader();
-  await loadConsolidatedSummary();
-  const q = $('#memQuery').value.trim();
+  loadConsolidatedSummary();
+  const query = $('#memQuery').value.trim();
   const sessions = $('#memSessions').checked;
+  const path = query ? '/memories/explore?q=' + encodeURIComponent(query) + '&limit=' + MEM_PAGE
+    : '/recent?limit=' + (MEM_PAGE + 1);
   try {
-    let facts, heading;
-    if (q) {
-      facts = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/memories/search?limit=50&q=' + encodeURIComponent(q));
-      if (!sessions) facts = facts.filter(f => !String(f.key).startsWith('/agent-sessions/'));
-      heading = facts.length + ' match' + (facts.length === 1 ? '' : 'es') + ' for "' + esc(q) + '"';
-    } else {
-      facts = await loadRecent(ns, sessions);
-      heading = 'Latest writes';
-    }
-    $('#memList').innerHTML = `<div class="mb-2 text-xs text-dim">${heading}</div>` + (facts.length
-      ? `<div class="flex flex-col">${facts.map(f => {
-          const id = f.id || f.key;
-          const open = memExpanded.has(id);
-          const body = String(f.body || '');
-          const long = body.length > 220 || body.includes('\n');
-          return `<div class="border-b border-line py-2.5">
-            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-              <span class="min-w-0 break-all font-mono text-sm text-ink">${esc(f.key)}</span>
-              <span class="font-mono text-xs text-dim">${esc(f.author || '')}</span>
-              <span class="ml-auto shrink-0 font-mono text-xs text-dim">${esc(relAge(f.created_at) || '')}</span>
-            </div>
-            <div class="mt-1 whitespace-pre-wrap break-words text-sm ${open ? 'text-ink' : 'text-dim'}">${esc(open || !long ? body : body.slice(0, 220).split('\n')[0] + ' …')}</div>
-            ${long ? `<button type="button" class="mt-1 text-xs text-dim hover:text-brand" data-mem-toggle="${esc(id)}">${open ? 'show less' : 'show more'}</button>` : ''}
-          </div>`;
-        }).join('')}</div>`
-      : `<div class="empty-state">${q ? 'Nothing matches.' : 'No writes yet' + (sessions ? '' : ' (outside captured sessions)') + '.'}</div>`) +
-      (!q && memHasMore ? '<button type="button" class="btn mt-3" data-mem-more>load more</button>' : '');
+    const data = await api(nsPath() + path + '&offset=' + memOffset + (sessions ? '&sessions=1' : ''));
+    if (ticket !== memSeq || ns !== reqNS) return;
+    const facts = (data.facts || []).slice(0, MEM_PAGE);
+    const more = query ? data.more : (data.facts || []).length > MEM_PAGE;
+    const title = query ? `Matches for “${esc(query)}”` : 'Latest writes';
+    const explanation = query && facts.length
+      ? `<details class="mb-3 text-xs text-dim"><summary>How these results rank</summary>
+           <p class="mt-2">Full-text search · ${esc(data.method)} · ${esc(data.terms)}. Higher scores rank first for this query.
+           ${data.from ? `Written from ${esc(data.from)} until ${esc(data.until)}.` : ''}
+           ${sessions ? 'Captured sessions included.' : 'Captured sessions excluded before ranking.'}</p></details>` : '';
+    const rows = facts.map((f,i) => `<button type="button" class="memory-row" data-history="${esc(f.key)}">
+      <span class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span class="break-all font-mono text-sm text-ink">${esc(f.key)}</span>
+        ${query ? `<span class="pill text-live">#${memOffset + i + 1} · ${esc(data.method)} ${Number(f.score).toPrecision(4)}</span>` : ''}
+        <span class="text-xs text-dim">${esc(f.author || '')}</span>
+        <span class="ml-auto font-mono text-xs text-dim">${esc(relAge(f.created_at) || '')}</span>
+      </span>
+      <span class="kanban-clamp mt-1 break-words text-sm text-dim">${esc(f.body)}</span>
+    </button>`).join('');
+    const empty = query ? 'No matches' + (sessions ? '.' : ' outside captured sessions.') : 'No writes on this page.';
+    const pager = memOffset || more ? `<div class="mt-3 flex items-center gap-2 text-xs text-dim">
+      <button class="btn" data-memory-page="-1" ${memOffset ? '' : 'disabled'}>Previous</button>
+      ${facts.length ? `${memOffset + 1}–${memOffset + facts.length}` : ''}
+      <button class="btn" data-memory-page="1" ${more ? '' : 'disabled'}>Next</button></div>` : '';
+    replaceRows($('#memList'), `<div class="mb-2 flex flex-wrap justify-between gap-2 text-xs text-dim">
+      <span role="status">${title}</span><span>Open a record for history and links</span></div>
+      ${explanation}${rows || `<div class="empty-state">${empty}</div>`}${pager}`);
   } catch (e) {
-    $('#memList').innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
+    if (ticket === memSeq && ns === reqNS) $('#memList').innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
   }
 }
 
-$('#view').addEventListener('click', e => {
-  if (e.target.closest('[data-mem-more]')) { memWanted += MEM_PAGE; loadMemory(); return; }
+// Native dialog for read-only drilldowns and an explicit proposal review.
+// Every new request invalidates the previous response, including on sign-out.
+let inspectSeq = 0;
+function inspection(title, load) {
+  if (!authed) return;
+  const dialog = $('#inspect');
+  const seq = ++inspectSeq;
+  $('#inspectTitle').textContent = title;
+  $('#inspectBody').textContent = 'Loading…';
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  load().then(html => {
+    if (seq === inspectSeq && dialog.open) $('#inspectBody').innerHTML = html;
+  }).catch(err => {
+    if (seq === inspectSeq && dialog.open) $('#inspectBody').textContent = err.message;
+  });
+}
+function localStamp(value) {
+  return Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+}
+
+const keyLink = key => `<button type="button" class="link-key" data-history="${esc(key)}">${esc(key)}</button>`;
+const codeBlock = value => `<pre class="detail-code">${esc(typeof value === 'string' ? value : JSON.stringify(value, null, 2))}</pre>`;
+
+function historyHTML(key, data, offset) {
+  const links = (data.links || []).map(l => {
+    const out = l.from_key === key;
+    return `<li class="py-1">${out ? 'Outgoing' : 'Incoming'} · ${esc(l.link_type)} · ${keyLink(out ? l.to_key : l.from_key)}
+      ${l.description ? `<p class="text-dim">${esc(l.description)}</p>` : ''}</li>`;
+  }).join('');
+  const revisions = (data.revisions || []).map((r,i) => {
+    const fields = [
+      r.author || r.writer, r.source_ref, r.task_id,
+      r.expires_at && 'Expires ' + localStamp(r.expires_at),
+      r.invalid_at && 'Superseded ' + localStamp(r.invalid_at),
+      'Importance ' + Number(r.importance || 0).toFixed(2),
+      (r.access_count || 0) + ' recorded hits',
+    ].filter(Boolean).map(esc).join(' · ');
+    return `<details class="inspect-row" ${i === 0 ? 'open' : ''}>
+      <summary>${esc(localStamp(r.created_at))} · ${esc(r.action)} · ${esc(r.writer || r.author)}</summary>
+      <p class="mt-2 break-words text-xs text-dim">${fields}</p>
+      ${codeBlock(r.body || 'No body')}
+      ${r.attributes ? `<details><summary>Attributes</summary>${codeBlock(r.attributes)}</details>` : ''}
+      </details>`;
+  }).join('');
+  const move = (at,label) => `<button class="btn" data-history="${esc(key)}" data-offset="${at}">${label}</button>`;
+  return `<h3>Relationships</h3><ul>${links || '<li class="text-dim">No active links</li>'}</ul>
+    ${data.links_truncated ? '<p>Showing up to 25 links in each direction.</p>' : ''}
+    <h3>Revision history</h3>${revisions || '<p>No revisions found.</p>'}
+    ${offset ? move(offset-10,'Newer') : ''} ${data.more ? move(offset+10,'Older') : ''}`;
+}
+
+function qualityHTML(groups) {
+  const section = (g, label, help) => `<details class="inspect-row">
+    <summary>${esc(g.count)} · ${label}</summary><p class="my-2 text-sm text-dim">${help}</p>
+    <ul>${(g.keys || []).map(k => `<li>${keyLink(k)}</li>`).join('')}</ul>
+    ${g.count > 10 ? '<p>Showing the ten oldest examples.</p>' : ''}</details>`;
+  return `<p class="text-dim">Live records across this namespace, including captured sessions. Open a group to inspect examples.</p>
+    ${section(groups.stale,'Potentially stale observations','New evidence was written after the observation was consolidated. Check relevance before updating it.')}
+    ${section(groups.conflicts,'Records with conflicting evidence','Each record has an outgoing contradiction link to another live record. Inspect both before deciding which to use.')}
+    ${section(groups.unused,'No recorded hits','These current revisions have zero tracked search hits. Direct reads and some retrieval paths do not increment this count.')}`;
+}
+
+function handoffHTML(events) {
+  if (!events.length) return '<p>No work claims, task updates or messages yet.</p>';
+  return `<p class="text-dim">Latest 50 events across the namespace. A message acknowledgement confirms receipt only.</p>
+    <ol>${events.map(e => `<li class="inspect-row">
+      <div class="flex flex-wrap items-center gap-2"><span class="font-mono text-xs">${esc(e.actor)}</span>
+      ${pill(e.kind)} ${e.peer ? `<span>${e.kind === 'sent' ? 'to' : 'from'} ${esc(e.peer)}</span>` : ''}
+      ${e.key ? `<span class="text-dim">${esc(e.key)}</span>` : ''}
+      <time class="ml-auto text-xs text-dim">${esc(localStamp(e.at))}</time></div>
+      ${e.detail ? `<p class="mt-2 whitespace-pre-wrap text-sm">${esc(e.detail)}</p>` : ''}</li>`).join('')}</ol>`;
+}
+
+document.addEventListener('click', e => {
+  if (e.target.closest('[data-inspect-close]')) { $('#inspect').close(); return; }
   if (e.target.closest('[data-mem-summary]')) { memSummaryOpen = !memSummaryOpen; loadConsolidatedSummary(); return; }
-  const t = e.target.closest('[data-mem-toggle]');
-  if (!t) return;
-  const id = t.dataset.memToggle;
-  if (memExpanded.has(id)) memExpanded.delete(id); else memExpanded.add(id);
-  loadMemory();
+  const move = e.target.closest('[data-memory-page]');
+  if (move) {
+    memOffset = Math.max(0, memOffset + Number(move.dataset.memoryPage) * MEM_PAGE);
+    $('#view').scrollTop = 0;
+    loadMemory();
+    return;
+  }
+  if (!ns) return;
+  if (e.target.closest('[data-quality]')) inspection('Memory quality · ' + ns, async () => qualityHTML(await api(nsPath() + '/memories/quality')));
+  if (e.target.closest('[data-handoffs]')) inspection('Handoff timeline · ' + ns, async () => handoffHTML((await api(nsPath() + '/handoffs')).events));
+  const history = e.target.closest('[data-history]');
+  if (history) {
+    const key = history.dataset.history, offset = Number(history.dataset.offset || 0);
+    inspection(key, async () => historyHTML(key, await api(nsPath() + '/memories/detail?key=' + encodeURIComponent(key) + '&offset=' + offset), offset));
+  }
 });
 
 // ---------------------------------------------------------------------
@@ -725,7 +943,8 @@ function boardTabsHTML(active, counts) {
 
 function mountBoard(el) {
   el.innerHTML = `
-    <div id="boardSummary" class="mb-3"></div>
+    <div class="mb-3 flex flex-wrap items-start justify-between gap-2"><div id="boardSummary" class="min-w-0 flex-1"></div>
+    <button class="btn" data-handoffs>Handoff timeline</button></div>
     <nav id="boardTabs" role="tablist" aria-label="Task state" class="mb-3 flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line">${boardTabsHTML(boardState, null)}</nav>
     <div id="boardTable"></div>`;
 }
@@ -742,7 +961,10 @@ $('#view').addEventListener('click', e => {
   const more = e.target.closest('[data-kanban-more]');
   if (more) {
     const st = more.dataset.kanbanMore;
-    kanbanShown[st] = (kanbanShown[st] || KANBAN_PAGE) + KANBAN_PAGE;
+    if (kanbanShown[st] >= 500) {
+      boardState = st;
+      pageOffset.board = 500;
+    } else kanbanShown[st] = (kanbanShown[st] || KANBAN_PAGE) + KANBAN_PAGE;
     loadBoardTable();
     return;
   }
@@ -786,6 +1008,7 @@ function kanbanCardHTML(t) {
       ${t.ready ? '<span class="pill shrink-0 text-live">ready</span>' : ''}
     </div>
     ${t.title ? `<div class="kanban-clamp mt-1 text-xs text-dim">${esc(t.title)}</div>` : ''}
+    ${t.state === 'pending' && !t.ready && !t.holder && t.depends_on?.length ? `<div class="mt-1 text-xs text-wait">Depends on ${esc(t.depends_on.join(', '))}</div>` : ''}
     ${t.status && (t.state === 'blocked' || t.state === 'review') ? `<div class="kanban-clamp mt-1.5 font-mono text-xs ${stateClass(t.state)}">${esc(t.status)}</div>` : ''}
     <div class="mt-2 flex items-center justify-between gap-2 font-mono text-xs text-dim">
       <span class="truncate">${esc(t.holder || t.by || '')}</span>
@@ -806,7 +1029,7 @@ function kanbanHTML(cols) {
       ${tasks.length
         ? `<ul class="flex flex-col gap-2">${tasks.map(kanbanCardHTML).join('')}</ul>`
         : '<div class="px-1 py-4 text-center text-xs text-dim">none</div>'}
-      ${total > tasks.length ? `<button type="button" class="btn mt-2 w-full" data-kanban-more="${esc(st)}">show ${Math.min(KANBAN_PAGE, total - tasks.length)} more of ${total - tasks.length}</button>` : ''}
+      ${total > tasks.length ? `<button type="button" class="btn mt-2 w-full" data-kanban-more="${esc(st)}">${tasks.length >= 500 ? "Continue in list" : `show ${Math.min(KANBAN_PAGE, total - tasks.length)} more of ${total - tasks.length}`}</button>` : ''}
     </section>`;
   }).join('')}</div>`;
 }
@@ -828,7 +1051,9 @@ function boardListHTML(b, st, c) {
     : '<div class="empty-state">' + (c.total ? 'no ' + esc(st.replace('_', ' ')) + ' tasks' : 'no tasks yet') + '</div>';
 }
 
+let boardSeq = 0;
 async function loadBoardTable() {
+  const request = ++boardSeq;
   if (!ns) {
     $('#boardSummary').innerHTML = '';
     $('#boardTabs').innerHTML = boardTabsHTML(boardState, null);
@@ -841,14 +1066,15 @@ async function loadBoardTable() {
     let c, head, body;
     if (isKanban(st)) {
       const states = kanbanStates(st);
-      const pages = await Promise.all(states.map(s => api(boardURL(reqNS, s, 0, kanbanShown[s] || KANBAN_PAGE))));
-      if (reqNS !== ns || st !== boardState) return; // switched mid-flight
-      head = pages[0];
-      boardTasks = new Map(pages.flatMap(p => (p.tasks || []).map(t => [t.id, t])));
+      const limit = Math.min(500, Math.max(KANBAN_PAGE, ...Object.values(kanbanShown)));
+      head = await api(boardURL(reqNS, st, 0, limit) + '&columns=1');
+      if (request !== boardSeq || reqNS !== ns || st !== boardState) return;
+      boardTasks = new Map((head.tasks || []).map(t => [t.id, t]));
       c = head.counts || {};
-      const cols = states.map((s, i) => {
+      const cols = states.map(s => {
         const [, label, dot] = KANBAN_COLS.find(k => k[0] === s);
-        return { st: s, label, dot, b: pages[i] };
+        const tasks = (head.tasks || []).filter(t => t.state === s).slice(0, kanbanShown[s] || KANBAN_PAGE);
+        return { st: s, label, dot, b: { tasks, total: c[s] || 0 } };
       });
       body = c.total ? kanbanHTML(cols) : '<div class="empty-state">no tasks yet</div>';
     } else {
@@ -859,17 +1085,21 @@ async function loadBoardTable() {
         pageOffset.board = Math.max(0, Math.floor(Math.max(0, b.total - 1) / PAGE_SIZE) * PAGE_SIZE);
         b = await api(boardURL(reqNS, st, pageOffset.board));
       }
-      if (reqNS !== ns || st !== boardState) return;
+      if (request !== boardSeq || reqNS !== ns || st !== boardState) return;
       head = b;
       boardTasks = new Map((b.tasks || []).map(t => [t.id, t]));
       c = b.counts || {};
       boardRows = b.total !== undefined ? b.total : (b.tasks || []).length;
       body = boardListHTML(b, st, c);
     }
-    $('#boardSummary').innerHTML = boardSummaryHTML(head);
-    $('#boardTabs').innerHTML = boardTabsHTML(st, c);
-    $('#boardTable').innerHTML = body;
+    // The board has fresher counts than the cached cross-namespace summary.
+    applyBoardCounts(reqNS, c);
+    renderNamespaces();
+    replaceRows($('#boardSummary'), boardSummaryHTML(head));
+    replaceRows($('#boardTabs'), boardTabsHTML(st, c));
+    replaceRows($('#boardTable'), body);
   } catch (e) {
+    if (request !== boardSeq) return;
     $('#boardTable').innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
   }
 }
@@ -965,19 +1195,20 @@ async function openTaskModal(id) {
 async function loadApprovals() {
   try {
     const props = await api('/v1/proposals?status=proposed');
-    $('#approvalsProposals').innerHTML = props.length
+    reviewQueue.clear();
+    for (const prop of props) reviewQueue.set(prop.id, prop);
+    replaceRows($('#approvalsProposals'), props.length
       ? `<div class="table-wrap"><table class="data-table">
-          <thead><tr><th>Target</th><th>Class</th><th>Task</th><th>Age</th><th></th></tr></thead>
+          <thead><tr><th>Target</th><th>Class</th><th>Task</th><th>Created</th><th>Decision</th></tr></thead>
           <tbody>${props.map(p => `<tr>
             <td class="mono" data-label="Target">${esc(p.target)}</td>
             <td data-label="Class">${pill(p.action_class)}</td>
             <td class="mono" data-label="Task">${esc(p.task_id.slice(0, 8))}</td>
-            <td class="mono" data-label="Age">${esc(p.created_at.slice(0, 16))}</td>
-            <td><button class="btn" data-approve="${esc(p.id)}">approve</button>
-              <button class="btn" data-reject="${esc(p.id)}">reject</button></td>
+            <td class="mono" data-label="Created">${esc(localStamp(p.created_at))}</td>
+            <td><button class="btn" data-review="${esc(p.id)}">Review change</button></td>
           </tr>`).join('')}</tbody>
         </table></div>`
-      : '<div class="empty-state">nothing awaiting approval</div>';
+      : '<div class="empty-state">nothing awaiting approval</div>');
 
     const parked = await api('/v1/tasks?status=input_required');
     $('#approvalsParked').innerHTML = parked.length
@@ -999,24 +1230,150 @@ async function loadApprovals() {
   }
 }
 
-async function decide(id, status) {
-  await api('/v1/proposals/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status }) });
-  loadApprovals();
+const reviewQueue = new Map();
+// Only label explicit old/new pairs. The original payload remains visible
+// even for large integers, duplicate fields or unrecognized parameter shapes.
+function parameterChanges(params) {
+  let obj;
+  try { obj = JSON.parse(params); } catch { return ''; }
+  if (!obj || Array.isArray(obj) || typeof obj !== 'object') return '';
+  const simple = v => typeof v === 'string' || typeof v === 'boolean' || Number.isSafeInteger(v);
+  const rows = [];
+  for (const key of Object.keys(obj)) {
+    const name = /^old([A-Z_].*)$/.exec(key)?.[1];
+    const after = name ? 'new' + name : key === 'before' ? 'after' : key === 'old' ? 'new' : '';
+    if (!after || !Object.hasOwn(obj, after) || !simple(obj[key]) || !simple(obj[after])) continue;
+    rows.push(`<p class="mb-2">${esc(name?.replace(/^_/, '') || 'Value')} <code>${esc(JSON.stringify(obj[key]))} → ${esc(JSON.stringify(obj[after]))}</code></p>`);
+  }
+  return rows.join('');
 }
+
+function proposalHTML(p, ledger) {
+  const evidence = (ledger.events || []).filter(e => ['proposal', 'finding', 'tool_call', 'error'].includes(e.type));
+  const requester = evidence.find(e => e.type === 'proposal' && e.payload?.proposal_id === p.id)?.actor;
+  return `<p class="text-dim">${esc(p.action_class)} · Task ${esc(p.task_id)}</p>
+    <p>Requester ${esc(requester || 'not recorded')}</p>
+    <p>Task agent ${esc(ledger.task.agent_name || 'unassigned')} · ${esc(ledger.task.external_ref || ledger.task.source)}
+    ${p.expires_at ? ` · Expires ${esc(localStamp(p.expires_at))}` : ''}</p>
+    <h3>Proposed parameters</h3>${parameterChanges(p.params)}${codeBlock(p.params)}
+    <h3>Task evidence</h3>
+    ${evidence.length ? evidence.map(e => `<details class="inspect-row"><summary>#${esc(e.seq)} · ${esc(e.type)} · ${esc(e.actor)}</summary>${codeBlock(e.payload)}</details>`).join('') : '<p class="text-wait">No supporting evidence is recorded for this task.</p>'}
+    <form id="decisionForm" data-proposal="${esc(p.id)}" class="mt-4">
+      <label for="reason">Decision reason</label>
+      <textarea id="reason" required maxlength="1000" class="field mt-1 w-full" rows="2" placeholder="Explain the decision for the task ledger"></textarea>
+      <p class="my-2 text-xs text-dim">The decision is final and will be recorded. The external consumer controls execution.</p>
+      <p id="decisionError" role="alert" class="mb-2 text-wait"></p>
+      <button type="submit" class="btn primary" value="approved">Approve change</button>
+      <button type="submit" class="btn" value="rejected">Reject</button>
+    </form>`;
+}
+
+function notice(message) {
+  const el = $('#consoleNotice');
+  if (!el) return;
+  el.textContent = message;
+  el.classList.toggle('hidden', !message);
+}
+
+document.addEventListener('submit', async e => {
+  if (e.target.id === 'correctionForm') {
+    e.preventDefault();
+    const form = e.target;
+    const reason = $('textarea', form).value.trim();
+    const error = $('[role=alert]', form);
+    if (!reason) { error.textContent = 'Enter a correction first.'; return; }
+    const button = $('button', form);
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await api('/v1/proposals/' + encodeURIComponent(form.dataset.proposal) + '/corrections',
+        {method:'POST',body:JSON.stringify({reason})});
+      if (!authed) return;
+      if (form.isConnected) $('#inspect').close();
+      notice('Correction added to the ledger. The original decision still stands.');
+      if (current === 'runtime') await showTask(form.dataset.task);
+    } catch (err) {
+      error.textContent = err.message;
+      button.disabled = false;
+    }
+    return;
+  }
+  if (e.target.id !== 'decisionForm') return;
+  e.preventDefault();
+  const form = e.target;
+  const reason = $('#reason',form).value.trim(), error = $('#decisionError',form);
+  if (!reason || !e.submitter) { error.textContent = 'Enter a reason and choose an action.'; return; }
+  const status = e.submitter.value;
+  const buttons = $$('button',form);
+  if (buttons.some(b => b.disabled)) return;
+  buttons.forEach(b => {b.disabled = true;});
+  const result = await decide(form.dataset.proposal, status, reason);
+  if (!authed) return;
+  if (result.error) {
+    error.textContent = result.error;
+    if (result.stale) await loadApprovals();
+    else buttons.forEach(b => {b.disabled = false;});
+    return;
+  }
+  if (form.isConnected) $('#inspect').close();
+  notice('Decision recorded. Proposal ' + status + '.');
+  if (current === 'runtime') await loadApprovals();
+});
+
+async function decide(id, status, reason) {
+  try {
+    await api('/v1/proposals/' + encodeURIComponent(id), {method:'PATCH',body:JSON.stringify({status,reason})});
+    return {};
+  } catch (err) {
+    const stale = err.status === 409;
+    const message = stale ? 'This proposal has changed or expired. Close the review to see the current queue.' : err.message;
+    showActionError($('#approvalsProposals'), message);
+    return {error:message, stale};
+  }
+}
+
+function showActionError(container, msg) {
+  if (!container) return;
+  let banner = container.querySelector('[data-action-err]');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.setAttribute('data-action-err', '');
+    banner.setAttribute('role', 'alert');
+    banner.className = 'mb-2 rounded border border-brand bg-surface px-3 py-2 text-xs text-brand';
+    if (typeof container.prepend === 'function') container.prepend(banner);
+    else container.insertBefore(banner, container.firstChild || null);
+  }
+  banner.textContent = String(msg || 'action failed');
+}
+
 async function taskAct(id, act) {
-  await api('/v1/tasks/' + encodeURIComponent(id) + '/' + encodeURIComponent(act), { method: 'POST' });
-  refreshCurrent();
+  try {
+    await api('/v1/tasks/' + encodeURIComponent(id) + '/' + encodeURIComponent(act), { method: 'POST' });
+    refreshCurrent();
+  } catch (e) {
+    showActionError($('#approvalsParked') || $('#tasksTimeline'), e.message);
+  }
 }
 
 document.addEventListener('click', e => {
-  const approve = e.target.closest('[data-approve]');
-  const reject = e.target.closest('[data-reject]');
+  const correction = e.target.closest('[data-correction]');
+  if (correction) {
+    const id = correction.dataset.correction;
+    inspection('Add a correction', async () => `<form id="correctionForm" data-proposal="${esc(id)}" data-task="${esc(correction.dataset.task)}">
+      <p>This note is recorded against proposal ${esc(id)}. It cannot reverse the decision or cancel an action. Contact the executing system to stop work.</p>
+      <label class="block mt-3">Correction<textarea required maxlength="1000" rows="3" class="field w-full mt-1"></textarea></label>
+      <p class="my-2 text-wait" role="alert"></p>
+      <button class="btn primary" type="submit">Record correction</button></form>`);
+    return;
+  }
+  const review = e.target.closest('[data-review]');
   const requeue = e.target.closest('[data-requeue]');
   const cancel = e.target.closest('[data-cancel]');
   const ledger = e.target.closest('[data-ledger]');
-  if (approve) decide(approve.dataset.approve, 'approved');
-  else if (reject) decide(reject.dataset.reject, 'rejected');
-  else if (requeue) taskAct(requeue.dataset.requeue, 'requeue');
+  if (review) {
+    const p = reviewQueue.get(review.dataset.review);
+    if (p) inspection('Review · ' + p.target, async () => proposalHTML(p, await api('/v1/tasks/' + encodeURIComponent(p.task_id))));
+  } else if (requeue) taskAct(requeue.dataset.requeue, 'requeue');
   else if (cancel) taskAct(cancel.dataset.cancel, 'cancel');
   else if (ledger) showTask(ledger.dataset.ledger);
 });
@@ -1052,21 +1409,29 @@ $('#view').addEventListener('click', e => {
 });
 
 async function showTask(id) {
-  switchView('runtime');
-  const d = await api('/v1/tasks/' + encodeURIComponent(id));
   const tl = $('#tasksTimeline');
-  tl.classList.remove('hidden');
-  tl.innerHTML = `<div class="mb-2 text-sm text-dim"><b class="font-mono font-normal text-ink">${esc(d.task.id)}</b> ${pill(d.task.status)}
-      agent <b class="font-normal text-ink">${esc(d.task.agent_name || '-')}</b> ref <b class="font-mono font-normal text-ink">${esc(d.task.external_ref || '-')}</b></div>` +
-    (d.events || []).map(e => `<div class="flex gap-3 border-b border-line py-1.5 text-sm last:border-b-0">
-      <span class="mono min-w-[2.5rem]">${e.seq}</span>
-      <span class="mono min-w-[8rem] ${stateClass(e.type)}">${esc(e.type)}</span>
-      <div class="min-w-0 flex-1">
-        <span class="mono">${esc(e.actor)}</span>
-        <pre class="mt-0.5 whitespace-pre-wrap break-words text-xs text-dim">${esc(JSON.stringify(e.payload))}</pre>
-      </div>
-    </div>`).join('');
-  tl.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  if (!tl) return;
+  if (current !== 'runtime') switchView('runtime');
+  try {
+    const d = await api('/v1/tasks/' + encodeURIComponent(id));
+    tl.classList.remove('hidden');
+    tl.innerHTML = `<div class="mb-2 text-sm text-dim"><b class="font-mono font-normal text-ink">${esc(d.task.id)}</b> ${pill(d.task.status)}
+        agent <b class="font-normal text-ink">${esc(d.task.agent_name || '-')}</b> ref <b class="font-mono font-normal text-ink">${esc(d.task.external_ref || '-')}</b></div>` +
+      (d.events || []).map(e => `<div class="flex gap-3 border-b border-line py-1.5 text-sm last:border-b-0">
+        <span class="mono min-w-[2.5rem]">${e.seq}</span>
+        <span class="mono min-w-[8rem] ${stateClass(e.type)}">${esc(e.type)}</span>
+        <div class="min-w-0 flex-1">
+          <span class="mono">${esc(e.actor)}</span>
+          <pre class="mt-0.5 whitespace-pre-wrap break-words text-xs text-dim">${esc(JSON.stringify(e.payload))}</pre>
+          ${e.type === 'proposal_decision' && ['approved','rejected','expired'].includes(e.payload?.to)
+            ? `<button type="button" class="btn" data-correction="${esc(e.payload.proposal_id)}" data-task="${esc(id)}">Add correction</button>` : ''}
+        </div>
+      </div>`).join('');
+    tl.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  } catch (e) {
+    tl.classList.remove('hidden');
+    tl.innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -1247,15 +1612,20 @@ async function loadMessages() {
     resetMessagesState();
     msgLoadedNS = ns;
   }
+  const reqNS = ns;
   if (!(await refreshMessageLog())) return;
+  if (reqNS !== ns) return;
   try {
-    const md = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/members');
+    const md = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/members');
+    if (reqNS !== ns) return;
     msgMembers = md.members || [];
   } catch (e) {
+    if (reqNS !== ns) return;
     msgMembers = []; // liveness is best-effort; the thread/list still render
   }
   const dm = await fetchDiagnostics();
-  if (dm) { msgDiag = dm; msgDiagNS = ns; } // null keeps the previous map (still ns-tagged)
+  if (reqNS !== ns) return;
+  if (dm) { msgDiag = dm; msgDiagNS = reqNS; } // null keeps the previous map (still ns-tagged)
   renderParticipants();
   ensureMessageStream();
 }
@@ -1283,8 +1653,9 @@ function dedupeSortDesc(rows) {
 // are replaced wholesale; rows below that minimum - pulled in by an
 // earlier "Load older" - are kept rather than dropped.
 function mergeNewestPage(page) {
+  if (!page.length) { msgLog = []; return; }
   const minSeq = page.reduce((min, m) => Math.min(min, m.seq), Infinity);
-  const older = Number.isFinite(minSeq) ? msgLog.filter(m => m.seq < minSeq) : msgLog;
+  const older = Number.isFinite(minSeq) ? msgLog.filter(m => m.seq < minSeq) : [];
   msgLog = dedupeSortDesc(page.concat(older));
 }
 
@@ -1305,8 +1676,10 @@ function mergeOlderPage(page) {
 // loadOlderMessages). Once true it stays true, since new messages only
 // ever extend the newest end of the log.
 async function refreshMessageLog() {
+  const reqNS = ns;
   try {
-    const d = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/messages/log?limit=' + MSG_LOG_LIMIT);
+    const d = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/messages/log?limit=' + MSG_LOG_LIMIT);
+    if (reqNS !== ns) return false;
     const page = d.messages || [];
     if (page.length < MSG_LOG_LIMIT) msgExhausted = true;
     mergeNewestPage(page);
@@ -1315,6 +1688,7 @@ async function refreshMessageLog() {
     renderThread();
     return true;
   } catch (e) {
+    if (reqNS !== ns) return false;
     $('#msgConvoList').innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
     return false;
   }
@@ -1328,10 +1702,12 @@ function recomputeNextBefore() {
 
 async function loadOlderMessages() {
   if (!ns || msgExhausted || !msgNextBefore) return;
+  const reqNS = ns;
   const btn = $('#msgLoadOlder');
   btn.disabled = true;
   try {
-    const d = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/messages/log?limit=' + MSG_LOG_LIMIT + '&before=' + msgNextBefore);
+    const d = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/messages/log?limit=' + MSG_LOG_LIMIT + '&before=' + msgNextBefore);
+    if (reqNS !== ns) return;
     const older = d.messages || [];
     if (older.length < MSG_LOG_LIMIT) msgExhausted = true;
     mergeOlderPage(older);
@@ -1620,7 +1996,7 @@ async function streamMessages(streamNS, signal) {
 // ---------------------------------------------------------------------
 
 let agentsMembers = [];   // cached GET /members rows for the current namespace
-let agentsUnread = {};    // address -> count of log rows with empty acked_at
+let agentsUnread = Object.create(null); // address -> count of log rows with empty acked_at
 let agentsDiag = Object.create(null); // address -> latest diagnostic snapshot, tagged by agentsDiagNS
 let agentsDiagNS = '';    // namespace agentsDiag was fetched for (never show one namespace's report in another)
 
@@ -1633,6 +2009,7 @@ function relAge(iso) {
   if (!iso) return null;
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return null;
+  const stamp = Date.parse(overview && overview.now) || lastRefreshOK;
   const secs = Math.max(0, Math.floor((Date.now() - t) / 1000));
   if (secs < 60) return 'just now';
   const mins = Math.floor(secs / 60);
@@ -1808,10 +2185,13 @@ async function loadAgentsView() {
     $('#agentsSpecialistPanel').classList.add('hidden');
     return;
   }
+  const reqNS = ns;
   try {
-    const d = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/members');
+    const d = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/members');
+    if (reqNS !== ns) return;
     agentsMembers = d.members || [];
   } catch (e) {
+    if (reqNS !== ns) return;
     agentsMembers = [];
     $('#agentsHeader').textContent = '';
     $('#agentsTable').innerHTML = '<div class="empty-state">' + esc(e.message) + '</div>';
@@ -1819,16 +2199,21 @@ async function loadAgentsView() {
     return;
   }
   try {
-    const log = await api('/v1/namespaces/' + encodeURIComponent(ns) + '/messages/log?limit=500');
-    agentsUnread = {};
+    const log = await api('/v1/namespaces/' + encodeURIComponent(reqNS) + '/messages/log?limit=500');
+    if (reqNS !== ns) return;
+    agentsUnread = Object.create(null);
     (log.messages || []).forEach(m => {
-      if (!m.acked_at) agentsUnread[m.recipient] = (agentsUnread[m.recipient] || 0) + 1;
+      if (m && !m.acked_at && typeof m.recipient === 'string' && m.recipient) {
+        agentsUnread[m.recipient] = (agentsUnread[m.recipient] || 0) + 1;
+      }
     });
   } catch (e) {
-    agentsUnread = {}; // unread is best-effort; the members table still renders
+    if (reqNS !== ns) return;
+    agentsUnread = Object.create(null); // unread is best-effort; the members table still renders
   }
   const dm = await fetchDiagnostics();
-  if (dm) { agentsDiag = dm; agentsDiagNS = ns; } // null keeps the previous map (still ns-tagged)
+  if (reqNS !== ns) return;
+  if (dm) { agentsDiag = dm; agentsDiagNS = reqNS; } // null keeps the previous map (still ns-tagged)
   renderAgentsView();
   loadSpecialistAgents();
 }
@@ -1936,7 +2321,7 @@ function renderRuntimeIntro() {
   }
   const idle = !rt.ai_enabled || !rt.domain_agents;
   el.innerHTML = idle
-    ? `<b class="font-normal text-ink">Runtime idle${runtimeEmpty(rt) ? ', nothing has run here yet' : ''}.</b> ${rt.ai_enabled ? 'A model is configured' : 'No model is configured (<code class="font-mono text-ink">ai.enabled: false</code>)'} and ${fmtNum(rt.domain_agents)} domain agent${rt.domain_agents === 1 ? ' is' : 's are'} loaded, so nothing is investigated, proposed or billed here. Coding-agent work shows on the Board, Messages and Agents tabs.`
+    ? `<b class="font-normal text-ink">Runtime idle${runtimeEmpty(rt) ? ', nothing has run here yet' : ''}.</b> ${rt.ai_enabled ? 'A model is configured' : 'No model is configured (<code class="font-mono text-ink">ai.enabled: false</code>)'} and ${fmtNum(rt.domain_agents)} domain agent${rt.domain_agents === 1 ? ' is' : 's are'} loaded, so automatic investigations are paused. Existing tasks and proposals remain available below. Coding-agent work shows on the Board, Messages and Agents tabs.`
     : `<b class="font-normal text-ink">Runtime active.</b> ${fmtNum(rt.domain_agents)} domain agents, ${fmtNum(rt.ledger_tasks)} ledger tasks, ${usd(rt.month_cost_microusd || 0)} model spend this month.`;
 }
 
@@ -1961,13 +2346,13 @@ async function loadRuntime() {
 }
 
 // ---------------------------------------------------------------------
-// View registry, tab strip / bottom bar, and the 5s poll
+// View registry, tab strip / bottom bar, and live refresh
 // ---------------------------------------------------------------------
 
 const VIEWS = {
   overview: { label: 'Overview', mount: mountOverview, refresh: loadOverviewView },
   board: { label: 'Board', mount: mountBoard, refresh: loadBoard },
-  memory: { label: 'Memory', mount: mountMemory, refresh: loadMemory, poll: () => { if (!$('#memQuery').value.trim()) loadMemory(); } },
+  memory: { label: 'Memory', mount: mountMemory, refresh: loadMemory, poll: () => { if (!$('#memQuery').value.trim()) return loadMemory(); } },
   // `fill: true` gives this view's section a bounded, full height flex
   // column (see buildViewShell) instead of the default flow layout, so
   // its own panes - not the outer #view - own their scrolling (see
@@ -2007,6 +2392,7 @@ function switchView(name) {
   if (VIEWS[current].leave) VIEWS[current].leave();
   $('#view-' + current).classList.add('hidden');
   current = name;
+  notice('');
   $('#view-' + current).classList.remove('hidden');
   $$('#tabs .tab-btn').forEach(b => b.classList.toggle('on', b.dataset.view === name));
   $$('#bottombar .bottom-btn').forEach(b => b.classList.toggle('on', b.dataset.view === name));
@@ -2021,17 +2407,83 @@ function refreshCurrent() {
   VIEWS[current].refresh();
 }
 
-// The 5s poll: views may define a lighter `poll` (Memory skips the poll
-// while a search is open). The rail and the Runtime badge ride along on
-// the cached overview so every tab stays current, not just Overview.
-async function pollCurrent() {
-  if (!authed || document.hidden) return;
-  const v = VIEWS[current];
-  (v.poll || v.refresh)();
-  if (current !== 'overview' && !overviewMissing) {
-    try { await loadOverview(); renderNamespaces(); renderRuntimeBadge(); } catch (e) { /* pulse shows offline */ }
+// Stream frames are hints. Read the authoritative view again, merging
+// bursts into one refresh. Poll for missed events and other server processes.
+let consoleAbort = null, consoleLive = false, refreshTimer = 0;
+let refreshing = false, refreshAgain = false;
+function stopConsoleStream() {
+  consoleAbort?.abort();
+  consoleAbort = null;
+  consoleLive = false;
+  clearTimeout(refreshTimer);
+  refreshTimer = 0;
+}
+function scheduleRefresh() {
+  if (refreshTimer || document.hidden || !authed) return;
+  refreshTimer = setTimeout(() => { refreshTimer = 0; pollCurrent(); }, 350);
+}
+function startConsoleStream() {
+  stopConsoleStream();
+  consoleAbort = new AbortController();
+  followConsole(consoleAbort.signal);
+}
+async function followConsole(signal) {
+  const h = {Accept: 'text/event-stream'};
+  if (token()) h.Authorization = 'Bearer ' + token();
+  try {
+    const response = await fetch('/v1/brain/events', {headers:h,signal});
+    if (signal.aborted) return;
+    if (response.status === 401) { showLogin('Your API key was rejected. Sign in again.'); return; }
+    if (!response.ok || !response.body) return;
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    while (!signal.aborted) {
+      const {value,done} = await reader.read();
+      if (done || signal.aborted) return;
+      buffer += decoder.decode(value,{stream:true});
+      const {frames,rest} = parseSSEFrames(buffer);
+      buffer = rest;
+      for (const frame of frames) {
+        if (frame.event === 'hello') { consoleLive = true; renderPulse(); continue; }
+        const event = JSON.parse(frame.data);
+        if (current === 'messages' && ['agent_message','message_ack'].includes(event.kind)) continue;
+        if (current === 'overview' || !event.namespace || event.namespace === ns) scheduleRefresh();
+      }
+    }
+  } catch { /* Reconcile on the fallback timer. */ }
+  finally {
+    if (!signal.aborted) { consoleLive = false; consoleAbort = null; }
   }
 }
+async function pollCurrent() {
+  if (!authed || document.hidden) return;
+  if (refreshing) { refreshAgain = true; return; }
+  refreshing = true;
+  try {
+    const oldNS = ns;
+    if (current !== 'overview') {
+      try { await loadNamespaces(); } catch { /* pulse shows offline */ }
+    }
+    if (!authed) return;
+    const v = VIEWS[current];
+    if (oldNS !== ns) {
+      memOffset = pageOffset.board = 0;
+      $('#memQuery').value = '';
+      ++inspectSeq;
+      if ($('#inspect').open) $('#inspect').close();
+    }
+    if (current === 'memory' && $('#memQuery').value.trim()) $('#memHeader').innerHTML = nsHeader();
+    await (v.poll || v.refresh)();
+  } finally {
+    refreshing = false;
+    if (refreshAgain) {refreshAgain = false; scheduleRefresh();}
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!authed) return;
+  if (document.hidden) stopConsoleStream();
+  else { startConsoleStream(); scheduleRefresh(); }
+});
 function refreshAll() {
   diagUnsupported = false; // a new token may point at a different server
   loadNamespacesAndRefresh();
@@ -2041,7 +2493,11 @@ $$('#tabs .tab-btn').forEach(b => b.classList.toggle('on', b.dataset.view === cu
 $$('#bottombar .bottom-btn').forEach(b => b.classList.toggle('on', b.dataset.view === current));
 buildViewShell();
 boot();
-setInterval(pollCurrent, 5000);
+setInterval(() => {
+  if (!authed || document.hidden) return;
+  if (!consoleAbort) startConsoleStream();
+  if (!consoleLive || Date.now() - lastRefreshOK >= 9500) pollCurrent();
+}, 5000);
 
 // Test seam for node --test (internal/api/ui/console.test.mjs), which
 // evaluates this file in a vm sandbox with DOM stubs and a `module`
@@ -2051,9 +2507,17 @@ if (typeof module === 'object' && module && module.exports) {
   module.exports = {
     esc, diagWords, relEta, relAge, diagnosticsHTML, fetchDiagnostics, diagFor,
     stateClass, probeAuth, nsIsIdle, taskBar, pagerHTML, pageStep, boardURL, consBadge, boardTabsHTML, tabCount, kanbanStates, kanbanHTML, taskModalHTML, exactFact, memberChipsHTML, nsHeader,
+    loadConsolidatedSummary, loadMemory, loadMessages, refreshMessageLog, loadOlderMessages, mergeNewestPage, loadAgentsView, decide, taskAct, showTask,
     pageOffset, PAGE_SIZE,
     getDiagUnsupported: () => diagUnsupported,
     setDiagUnsupported: v => { diagUnsupported = v; },
     setNS: v => { ns = v; },
+    setNamespaces: v => { namespaces = v; },
+    getMsgLog: () => msgLog,
+    setMsgLog: v => { msgLog = v; },
+    setMsgNextBefore: v => { msgNextBefore = v; },
+    setMsgExhausted: v => { msgExhausted = v; },
+    getAgentsUnread: () => agentsUnread,
+    getAgentsMembers: () => agentsMembers,
   };
 }

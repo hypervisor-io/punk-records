@@ -20,7 +20,7 @@ const (
 	shellEnvHeader   = "# managed by punk connect / punk login; rewritten on every run\n"
 	shellBlockBegin  = "# >>> punk >>>"
 	shellBlockEnd    = "# <<< punk <<<"
-	shellBlockSource = `[ -f "%[1]s" ] && . "%[1]s"`
+	shellBlockSource = `[ -f %[1]s ] && . %[1]s`
 )
 
 // ShellEnvPath is the private env file the rc blocks source: env next to
@@ -29,19 +29,40 @@ func ShellEnvPath() string {
 	return filepath.Join(filepath.Dir(CredentialsPath()), "env")
 }
 
-// shellQuote single-quotes s for POSIX sh.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// ShellQuote single-quotes s for POSIX sh whenever s is empty or contains
+// bytes outside the safe unquoted POSIX word set [A-Za-z0-9_./:-].
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == ':' || c == '-'
+		if !safe {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
+}
+
+func shellEnvCleartextRemote(serverURL string) bool {
+	if c, err := canonicalBaseURL(strings.TrimSpace(serverURL)); err == nil {
+		return isCleartextRemote(c)
+	}
+	return isCleartextRemote(strings.ToLower(strings.TrimSpace(serverURL)))
 }
 
 // ShellEnvContent renders the env file: PUNK_URL always, PUNK_API_KEY
-// only when there is a key (an unauthenticated server needs none).
+// only when there is a key and the URL is not a cleartext remote http
+// endpoint (matching ResolveServer's refusal to transmit saved keys
+// over plain http to non-loopback hosts).
 func ShellEnvContent(serverURL, apiKey string) string {
 	var b strings.Builder
 	b.WriteString(shellEnvHeader)
-	fmt.Fprintf(&b, "export PUNK_URL=%s\n", shellQuote(serverURL))
-	if apiKey != "" {
-		fmt.Fprintf(&b, "export PUNK_API_KEY=%s\n", shellQuote(apiKey))
+	fmt.Fprintf(&b, "export PUNK_URL=%s\n", ShellQuote(serverURL))
+	if apiKey != "" && !shellEnvCleartextRemote(serverURL) {
+		fmt.Fprintf(&b, "export PUNK_API_KEY=%s\n", ShellQuote(apiKey))
 	}
 	return b.String()
 }
@@ -82,7 +103,7 @@ func WriteShellEnv(envPath string, rcFiles []string, serverURL, apiKey string) (
 		}
 		res.EnvChanged = true
 	}
-	block := shellBlockBegin + "\n" + fmt.Sprintf(shellBlockSource, envPath) + "\n" + shellBlockEnd + "\n"
+	block := shellBlockBegin + "\n" + fmt.Sprintf(shellBlockSource, ShellQuote(envPath)) + "\n" + shellBlockEnd + "\n"
 	for _, rc := range rcFiles {
 		raw, err := os.ReadFile(rc)
 		if err != nil && !os.IsNotExist(err) {
@@ -106,4 +127,27 @@ func WriteShellEnv(envPath string, rcFiles []string, serverURL, apiKey string) (
 		res.RCChanged = append(res.RCChanged, rc)
 	}
 	return res, nil
+}
+
+// RemoveShellEnv removes envPath when it exists and starts with
+// shellEnvHeader. A missing file or a file not managed by punk is left
+// alone and returns (false, nil).
+func RemoveShellEnv(envPath string) (bool, error) {
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %s: %w", envPath, err)
+	}
+	if !bytes.HasPrefix(raw, []byte(shellEnvHeader)) {
+		return false, nil
+	}
+	if err := os.Remove(envPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("remove %s: %w", envPath, err)
+	}
+	return true, nil
 }

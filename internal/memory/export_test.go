@@ -132,3 +132,48 @@ func TestImportDefenseBlock(t *testing.T) {
 		t.Fatalf("recall = %+v, want only /clean (blocked record never landed)", facts)
 	}
 }
+
+func TestImportJSONLPerNamespaceDefense(t *testing.T) {
+	ctx := context.Background()
+	const secretLine = `{"id":"s1","key":"/secret","action":"add","body":"token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789","created_at":"2026-07-06T00:00:00.000000000Z"}` + "\n"
+
+	// Case 1: global "off", per-ns "redact" and "block".
+	s1, _, _ := newTest(t)
+	s1.SetDefense("off")
+	s1.SetDefensePolicy("ns-redact", "redact")
+	s1.SetDefensePolicy("ns-block", "block")
+
+	imp, _, blk, err := s1.ImportJSONL(ctx, "ns-redact", strings.NewReader(secretLine))
+	if err != nil || imp != 1 || blk != 0 {
+		t.Fatalf("global off / ns redact = %d/%d err=%v", imp, blk, err)
+	}
+	facts, err := s1.Recall(ctx, "ns-redact", "/", 0)
+	if err != nil || len(facts) != 1 || !strings.Contains(facts[0].Body, "[REDACTED:github_token]") {
+		t.Fatalf("ns-redact stored %+v err=%v", facts, err)
+	}
+
+	imp, _, blk, err = s1.ImportJSONL(ctx, "ns-block", strings.NewReader(secretLine))
+	if err != nil || imp != 0 || blk != 1 {
+		t.Fatalf("global off / ns block = %d/%d err=%v", imp, blk, err)
+	}
+
+	// Case 2: global "redact", per-ns "block" and "off".
+	s2, _, _ := newTest(t)
+	s2.SetDefense("redact")
+	s2.SetDefensePolicy("ns-block", "block")
+	s2.SetDefensePolicy("ns-off", "off")
+
+	imp, _, blk, err = s2.ImportJSONL(ctx, "ns-block", strings.NewReader(secretLine))
+	if err != nil || imp != 0 || blk != 1 {
+		t.Fatalf("global redact / ns block = %d/%d err=%v", imp, blk, err)
+	}
+
+	imp, _, blk, err = s2.ImportJSONL(ctx, "ns-off", strings.NewReader(secretLine))
+	if err != nil || imp != 1 || blk != 0 {
+		t.Fatalf("global redact / ns off = %d/%d err=%v", imp, blk, err)
+	}
+	facts, err = s2.Recall(ctx, "ns-off", "/", 0)
+	if err != nil || len(facts) != 1 || strings.Contains(facts[0].Body, "REDACTED") {
+		t.Fatalf("ns-off should not be scrubbed: %+v err=%v", facts, err)
+	}
+}

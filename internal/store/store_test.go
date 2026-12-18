@@ -209,3 +209,123 @@ func TestSQLiteReaderPool(t *testing.T) {
 		t.Fatal("in-memory sqlite must read on its main pool")
 	}
 }
+
+func TestOpenSQLiteQuerySeparator(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "uri.db")
+	db, err := Open("sqlite", "file:"+p+"?cache=shared")
+	if err != nil {
+		t.Fatalf("open uri dsn with query: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if db.Reader() == db.DB {
+		t.Fatal("file URI sqlite must get its own read pool")
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (42)`); err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	if err := db.Reader().QueryRowContext(ctx, `SELECT v FROM t`).Scan(&v); err != nil || v != 42 {
+		t.Fatalf("reader query = %d %v, want 42", v, err)
+	}
+}
+
+func TestOpenSQLiteAutoVacuumFreshOnly(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Fresh DB path gets auto_vacuum = INCREMENTAL (2).
+	freshPath := filepath.Join(dir, "fresh.db")
+	fresh, err := Open("sqlite", freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.MigrateUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var mode int
+	if err := fresh.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != 2 {
+		t.Fatalf("fresh DB auto_vacuum = %d, want 2 (INCREMENTAL)", mode)
+	}
+	_ = fresh.Close()
+
+	// Zero-byte pre-created file also counts as fresh.
+	zeroPath := filepath.Join(dir, "zero.db")
+	if err := os.WriteFile(zeroPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zeroDB, err := Open("sqlite", zeroPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zeroDB.MigrateUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := zeroDB.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != 2 {
+		t.Fatalf("zero-byte DB auto_vacuum = %d, want 2 (INCREMENTAL)", mode)
+	}
+	_ = zeroDB.Close()
+
+	// Existing populated DB with auto_vacuum = NONE (0) must NOT be vacuumed or rewritten on Open.
+	existingPath := filepath.Join(dir, "existing.db")
+	raw, err := sql.Open("sqlite", existingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `PRAGMA auto_vacuum = 0; CREATE TABLE keep (v INT); INSERT INTO keep VALUES (9);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	reopened, err := Open("sqlite", existingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != 0 {
+		t.Fatalf("existing DB auto_vacuum = %d, want 0 (must not run VACUUM on open)", mode)
+	}
+	var v int
+	if err := reopened.QueryRowContext(ctx, `SELECT v FROM keep`).Scan(&v); err != nil || v != 9 {
+		t.Fatalf("existing row = %d %v, want 9", v, err)
+	}
+}
+
+func TestRebindSingleQuotedLiterals(t *testing.T) {
+	sq := &DB{Driver: "sqlite"}
+	cases := []struct {
+		in, want string
+	}{
+		{
+			in:   `SELECT $1, '$2', 'it''s $3', '''', 'a''$4''b', '' FROM t WHERE x = $2 AND y = $10`,
+			want: `SELECT ?1, '$2', 'it''s $3', '''', 'a''$4''b', '' FROM t WHERE x = ?2 AND y = ?10`,
+		},
+		{
+			in:   `SELECT $1, '$1'`,
+			want: `SELECT ?1, '$1'`,
+		},
+		{
+			in:   `SELECT '$not_a_num', $1`,
+			want: `SELECT '$not_a_num', ?1`,
+		},
+	}
+	for _, tc := range cases {
+		if got := sq.Rebind(tc.in); got != tc.want {
+			t.Errorf("Rebind(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	pg := &DB{Driver: "postgres"}
+	const pgQuery = `SELECT $1, '$2' FROM t WHERE x = $2`
+	if got := pg.Rebind(pgQuery); got != pgQuery {
+		t.Errorf("postgres Rebind modified query: %q", got)
+	}
+}

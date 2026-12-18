@@ -33,6 +33,7 @@ description: {{printf "%q" .Spec.Description}}
 ---
 {{.Marker}}
 {{.Body}}
+Arguments: $ARGUMENTS
 `))
 
 // OpenCodeCommandsDir resolves the native commands directory: global

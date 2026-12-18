@@ -230,16 +230,35 @@ func TestConnectAntigravityMCP(t *testing.T) {
 		t.Fatal(changed, err)
 	}
 	punk := readSettings(t, p)["mcpServers"].(map[string]any)["punk"].(map[string]any)
-	if punk["serverUrl"] != "http://punk.lan:9090/mcp?toolset=agent" {
+	if punk["url"] != "http://punk.lan:9090/mcp?toolset=agent" {
 		t.Fatalf("entry = %v", punk)
 	}
-	if _, hasURL := punk["url"]; hasURL {
-		t.Fatal("antigravity rejects the legacy url key; only serverUrl may be written")
+	if _, hasServerURL := punk["serverUrl"]; hasServerURL {
+		t.Fatal("antigravity primary key is url; serverUrl should not be written")
 	}
 	h := punk["headers"].(map[string]any)
 	if h["Authorization"] != "Bearer prk_a" || h["X-Punk-Namespace"] != "agent-x-abcdef" {
 		t.Fatalf("headers = %v", h)
 	}
+	if changed, err := ConnectAntigravityMCP(p, o, false); err != nil || changed {
+		t.Fatalf("idempotent rerun: changed=%v err=%v", changed, err)
+	}
+
+	// Legacy serverUrl config must be recognized as ours and upgraded to url without --force.
+	if err := os.WriteFile(p, []byte(`{"mcpServers":{"punk":{"serverUrl":"http://old.lan:9090/mcp?toolset=agent"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := ConnectAntigravityMCP(p, o, false); err != nil || !changed {
+		t.Fatalf("legacy serverUrl reconnect must succeed without --force: changed=%v err=%v", changed, err)
+	}
+	upgraded := readSettings(t, p)["mcpServers"].(map[string]any)["punk"].(map[string]any)
+	if upgraded["url"] != "http://punk.lan:9090/mcp?toolset=agent" {
+		t.Fatalf("upgraded entry = %v", upgraded)
+	}
+	if _, hasServerURL := upgraded["serverUrl"]; hasServerURL {
+		t.Fatalf("upgraded entry must drop legacy serverUrl: %v", upgraded)
+	}
+
 	if err := os.WriteFile(p, []byte(`{"mcpServers":{"punk":{"command":"other"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}

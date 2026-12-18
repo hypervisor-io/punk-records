@@ -261,3 +261,36 @@ table.data-table tbody tr:hover td {
   outline: 2px solid var(--color-brand);
   outline-offset: 2px;
 }
+
+/* Operator workflows use the same surfaces, type and state colours as the board. */
+.btn.primary {
+  @apply border-brand bg-brand font-semibold text-bg;
+}
+#loginSubmit.secondary-login {
+  @apply border border-line bg-surface text-ink;
+}
+.btn:disabled { @apply cursor-default opacity-60; }
+.setup summary, #inspect summary, #memList summary { cursor:pointer; }
+.setup summary strong { @apply mx-2 text-sm; }
+.setup-steps { @apply my-4 grid gap-4 lg:grid-cols-3; }
+.setup-steps > div { min-width:0; }
+.setup-steps h3, #inspect h3 { @apply mb-2 font-semibold; }
+.setup-steps p, .setup-steps label { @apply text-sm text-dim; }
+.command { @apply my-2 flex items-center justify-between gap-2 rounded border border-line bg-bg p-2 text-xs; }
+.command code,.inspect-row,.detail-code,.link-key { overflow-wrap:anywhere; }
+.command .btn { @apply shrink-0; }
+.memory-row { @apply block w-full cursor-pointer border-b border-line px-2 py-3 text-left hover:bg-surface; }
+#inspect h3 { @apply mt-4; }
+.inspect-row { @apply border-b border-line py-3; }
+.inspect-row summary { @apply text-sm; }
+.detail-code { @apply my-2 whitespace-pre-wrap rounded border border-line bg-bg p-3 font-mono text-xs; }
+.link-key { @apply cursor-pointer text-left font-mono text-sm underline decoration-dim underline-offset-2 hover:text-brand; }
+#decisionForm { @apply border-t border-line pt-4; }
+#decisionForm button { @apply px-3 py-2; }
+#inspect header { @apply sticky top-0 bg-surface pb-2; }
+@media(max-width:480px){
+  #brandMark {display:none}
+  #topbar {gap:7px}
+  .bottom-btn {font-size:clamp(10px,3vw,12px);min-width:0}
+  .kanban {grid-auto-columns:minmax(76vw,1fr)}
+}

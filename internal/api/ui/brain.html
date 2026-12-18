@@ -37,25 +37,33 @@ html,body{height:100%;background:var(--ink);color:var(--text);font:13px/1.45 var
 #log li .count{color:var(--ember)}
 #log li .ns{color:var(--fire);font-size:10.5px;padding:1px 6px;border:1px solid rgba(255,196,112,.35);border-radius:4px;align-self:start;white-space:nowrap}
 #legend{position:fixed;left:24px;bottom:24px;width:320px;max-height:42vh;display:flex;flex-direction:column}
-#legend li{display:grid;grid-template-columns:10px minmax(0,1fr) 80px auto;gap:10px;align-items:center;padding:6px 16px;font:11.5px var(--mono);outline:none}
+#legend li{display:grid;grid-template-columns:10px minmax(0,1fr) 80px;gap:10px;align-items:center;padding:6px 16px;font:11.5px var(--mono);outline:none}
 #legend li:hover,#legend li:focus-visible{background:rgba(255,45,85,.07)}
 #legend li .sw{width:10px;height:10px;border-radius:50%;background:var(--fire);opacity:.15;box-shadow:0 0 8px var(--fire)}
 #legend li .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
 #legend li .bar{height:3px;background:var(--line);border-radius:2px;overflow:hidden}
 #legend li .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--glass),var(--fire))}
-#legend li .meta{color:var(--dim);font-size:10.5px;white-space:nowrap}
+#legend li .meta{grid-column:2/-1;color:#a8abbc;font-size:10.5px;white-space:nowrap}
 .tip{position:fixed;width:260px;padding:10px 12px;font:11.5px/1.5 var(--mono);color:var(--dim);pointer-events:none;z-index:2}
 .tip header{color:var(--text);font:600 12px/1.2 var(--sans);margin-bottom:6px;padding:0;border:0;display:block}
 .tip b{color:var(--glass);font-weight:500}
 @media (prefers-reduced-motion: reduce){.label{transition:none}}
 @media (max-width:1000px){#log{display:none}}
+.wordmark{z-index:1;max-width:calc(100vw - 54px)}
+.wordmark small{color:#abaebd;line-height:1.45}
+.wordmark small a{color:inherit}
+.wordmark nav{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.wordmark nav a{display:block;background:var(--panel);border:1px solid #424553;color:var(--text);padding:10px 12px;text-decoration:none;border-radius:6px;font:500 13px var(--sans)}
+.wordmark nav a:hover,.wordmark nav a:focus-visible{border-color:var(--fire)}
+#consoleLink{color:var(--fire)}
+@media(max-width:390px){#legend{width:calc(100vw - 48px)}}
 </style>
 </head>
 <body>
 <canvas id="scene"></canvas>
 <div id="vignette"></div>
 <div id="labels"></div>
-<div class="wordmark">Punk Records <b>brain</b><small id="meta">connecting</small></div>
+<div class="wordmark">Punk Records <b>brain</b><small id="meta">Connecting…</small><nav><a id="consoleLink" href="/ui">Open console</a><a href="/ui#setup">Connect an agent</a></nav></div>
 <aside id="legend" class="panel"><header><span>Regions</span></header><ul id="legendList"></ul></aside>
 <aside id="log" class="panel"><header><span>Activity</span><em id="logState">connecting</em></header><ol id="rows"></ol></aside>
 <aside id="tip" class="panel tip" hidden><header id="tipName"></header><div id="tipBody"></div></aside>

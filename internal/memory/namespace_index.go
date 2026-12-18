@@ -30,12 +30,11 @@ type NamespaceSummary struct {
 // latest revision when no newer revision of the key exists; that
 // anti-join seeks the (namespace_id, key, created_at) index per row and
 // runs about twice as fast as joining a grouped MAX(created_at) over the
-// whole table. Revisions tied on created_at both survive, which the
-// DISTINCT counts absorb.
+// whole table. The highest revision ID breaks ties on created_at.
 func (s *Store) NamespaceSummaries(ctx context.Context) ([]NamespaceSummary, error) {
 	// The full-table scan runs on the read pool so it never holds the
 	// single SQLite read-write connection (see store.DB.Reader).
-	rows, err := s.db.Reader().QueryContext(ctx, `
+	rows, err := s.db.Reader().QueryContext(ctx, s.db.Rebind(`
 		SELECT n.name,
 		       COUNT(DISTINCT m.key) AS facts,
 		       COUNT(DISTINCT CASE WHEN m.key LIKE '/tasks/%' AND m.key NOT LIKE '/tasks/%/%'
@@ -44,13 +43,15 @@ func (s *Store) NamespaceSummaries(ctx context.Context) ([]NamespaceSummary, err
 		FROM memories m
 		JOIN namespaces n ON n.id = m.namespace_id
 		WHERE m.action <> 'tombstone'
+		  AND (m.expiration_date IS NULL OR m.expiration_date > $1)
 		  AND NOT EXISTS (
 		      SELECT 1 FROM memories newer
 		      WHERE newer.namespace_id = m.namespace_id
 		        AND newer.key = m.key
-		        AND newer.created_at > m.created_at)
+		        AND newer.created_at >= m.created_at
+		        AND (newer.created_at > m.created_at OR newer.id > m.id))
 		GROUP BY n.name
-		ORDER BY n.name`)
+		ORDER BY n.name`), store.TimeToDB(s.now()))
 	if err != nil {
 		return nil, fmt.Errorf("namespace summaries: %w", err)
 	}

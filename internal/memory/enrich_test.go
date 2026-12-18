@@ -148,3 +148,19 @@ func TestEnrichKeyNoEmbedderIsNoop(t *testing.T) {
 		t.Fatalf("no-embedder enrich = %d, %v; want 0, nil", n, err)
 	}
 }
+
+func TestEnrichKeyBackfillUsesEmbedTextPrefix(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/inc/1", Body: "pool exhausted"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingEmbedder{dims: 3}
+	s.SetEmbedder(rec)
+	if _, err := s.EnrichKey(ctx, "ns", "/inc/1", 0.75, 2); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.inputs) != 1 || rec.inputs[0] != "key: /inc/1\npool exhausted" {
+		t.Fatalf("enrichKey embed input = %q, want %q", rec.inputs, "key: /inc/1\npool exhausted")
+	}
+}

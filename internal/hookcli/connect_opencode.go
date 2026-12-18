@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // ConnectOpenCode writes an OpenCode plugin file at pluginPath (see
@@ -61,4 +62,17 @@ func ConnectOpenCodeWith(pluginPath, serverURL string, opts OpenCodePluginOption
 		return false, err
 	}
 	return true, nil
+}
+
+// OpenCodePaths returns the managed plugin and the candidate JSON config.
+func OpenCodePaths(project bool, xdgConfigHome, home string) (pluginPath, configPath string) {
+	if project {
+		return filepath.Join(".opencode", "plugins", "punk-memory.js"), "opencode.json"
+	}
+	base := xdgConfigHome
+	if base == "" {
+		base = filepath.Join(home, ".config")
+	}
+	dir := filepath.Join(base, "opencode")
+	return filepath.Join(dir, "plugins", "punk-memory.js"), filepath.Join(dir, "opencode.json")
 }

@@ -2,13 +2,14 @@ package memory
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
-	"log/slog"
-
 	"github.com/hypervisor-io/punk-records/internal/bus"
+	"github.com/hypervisor-io/punk-records/internal/store"
 )
 
 func TestProvenanceRoundTrip(t *testing.T) {
@@ -378,5 +379,255 @@ func TestTypedLinks(t *testing.T) {
 	in, err := s.Neighbors(ctx, "repo", "/file/api.go", "in")
 	if err != nil || len(in) != 1 || in[0].FromKey != "/change/42" {
 		t.Fatalf("in neighbors = %v err=%v", in, err)
+	}
+}
+
+func TestSweepOutboxBatchedPreservesUndelivered(t *testing.T) {
+	s, db, clk := newTest(t)
+	ctx := context.Background()
+	now := clk.Now()
+
+	oldDelivered := store.TimeToDB(now.Add(-48 * time.Hour))
+	recentDelivered := store.TimeToDB(now.Add(-2 * time.Hour))
+	created := store.TimeToDB(now.Add(-72 * time.Hour))
+
+	for i := 0; i < 5; i++ {
+		if _, err := db.ExecContext(ctx, db.Rebind(`
+			INSERT INTO memory_outbox (kind, key, payload, created_at, delivered_at)
+			VALUES ('memory', $1, '{}', $2, $3)`),
+			"ns:/old/"+string(rune('a'+i)), created, oldDelivered); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO memory_outbox (kind, key, payload, created_at, delivered_at) VALUES
+		('memory', 'ns:/recent', '{}', $1, $2),
+		('memory', 'ns:/pending', '{}', $1, NULL)`),
+		created, recentDelivered); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := s.SweepOutbox(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("SweepOutbox(0) = %d %v, want 0", n, err)
+	}
+	n, err := s.sweepOutbox(ctx, 24*time.Hour, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 {
+		t.Fatalf("swept = %d, want 5", n)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memory_outbox`).Scan(&remaining); err != nil || remaining != 2 {
+		t.Fatalf("remaining outbox = %d %v, want 2 (/recent, /pending)", remaining, err)
+	}
+}
+
+func TestDrainOutboxBackoffAndHeadOfLineIsolation(t *testing.T) {
+	s, db, clk := newTest(t)
+	ctx := context.Background()
+	fixed := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return fixed }
+
+	if _, err := s.Remember(ctx, "ns1", "/poison", "bad", nil, "w"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Remember(ctx, "ns2", "/healthy1", "ok1", nil, "w"); err != nil {
+		t.Fatal(err)
+	}
+
+	poisonErr := errors.New("poison delivery failure")
+	var delivered []string
+	n, err := s.DrainOutbox(ctx, 10, func(e OutboxEvent) error {
+		if e.Key == "ns1:/poison" {
+			return poisonErr
+		}
+		delivered = append(delivered, e.Key)
+		return nil
+	})
+	if !errors.Is(err, poisonErr) {
+		t.Fatalf("first drain err = %v, want poisonErr", err)
+	}
+	if n != 1 || len(delivered) != 1 || delivered[0] != "ns2:/healthy1" {
+		t.Fatalf("delivered = %v (n=%d), want [ns2:/healthy1] even though ns1:/poison failed", delivered, n)
+	}
+
+	var attempts int
+	var lastErr, nextAt string
+	if err := db.QueryRowContext(ctx, `SELECT attempts, last_error, next_attempt_at FROM memory_outbox WHERE key = 'ns1:/poison'`).
+		Scan(&attempts, &lastErr, &nextAt); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || !strings.Contains(lastErr, "poison delivery failure") || nextAt <= store.TimeToDB(fixed) {
+		t.Fatalf("poison metadata = (%d, %q, %q), want attempts=1 and future next_attempt_at", attempts, lastErr, nextAt)
+	}
+
+	// Next immediate drain (still in backoff) must skip ns1:/poison completely and deliver ns2:/healthy2 cleanly.
+	if _, err := s.Remember(ctx, "ns2", "/healthy2", "ok2", nil, "w"); err != nil {
+		t.Fatal(err)
+	}
+	var seenKeys []string
+	n, err = s.DrainOutbox(ctx, 10, func(e OutboxEvent) error {
+		seenKeys = append(seenKeys, e.Key)
+		return nil
+	})
+	if err != nil || n != 1 || len(seenKeys) != 1 || seenKeys[0] != "ns2:/healthy2" {
+		t.Fatalf("second drain = n:%d err:%v seen:%v, want n=1 nil [ns2:/healthy2]", n, err, seenKeys)
+	}
+
+	// Advance through exponential backoff until attempts == 5 (exhausted).
+	for i := 2; i <= 5; i++ {
+		fixed = fixed.Add(outboxBackoff(i-1) + time.Millisecond)
+		seenKeys = nil
+		_, err = s.DrainOutbox(ctx, 10, func(e OutboxEvent) error {
+			seenKeys = append(seenKeys, e.Key)
+			return poisonErr
+		})
+		if !errors.Is(err, poisonErr) || len(seenKeys) != 1 || seenKeys[0] != "ns1:/poison" {
+			t.Fatalf("retry attempt %d = seen:%v err:%v", i, seenKeys, err)
+		}
+	}
+
+	// After 5 attempts, even a large clock jump must never retry ns1:/poison again.
+	fixed = fixed.Add(24 * time.Hour)
+	seenKeys = nil
+	n, err = s.DrainOutbox(ctx, 10, func(e OutboxEvent) error {
+		seenKeys = append(seenKeys, e.Key)
+		return nil
+	})
+	if err != nil || n != 0 || len(seenKeys) != 0 {
+		t.Fatalf("exhausted poison row still retried: n=%d err=%v seen=%v", n, err, seenKeys)
+	}
+	_ = clk
+}
+
+type slowHookEmbedder struct {
+	onEmbed func()
+}
+
+func (e *slowHookEmbedder) Dims() int { return 3 }
+func (e *slowHookEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	if e.onEmbed != nil {
+		e.onEmbed()
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1, 0, 0}
+	}
+	return out, nil
+}
+
+func TestSlowEmbedderStampsCreatedAtInTx(t *testing.T) {
+	s1, db, clk := newTest(t)
+	ctx := context.Background()
+	s2 := New(db, clk.Now)
+
+	// While s1's embedder stalls, s2 writes a newer revision of the same key
+	// and advances the clock by 10 seconds.
+	s1.SetEmbedder(&slowHookEmbedder{onEmbed: func() {
+		clk.Set(clk.Now().Add(5 * time.Second))
+		if _, err := s2.Write(ctx, WriteInput{Namespace: "ns", Key: "/race", Body: "fast-writer"}); err != nil {
+			t.Errorf("fast write failed: %v", err)
+		}
+		clk.Set(clk.Now().Add(5 * time.Second))
+	}})
+
+	slowFact, err := s1.Write(ctx, WriteInput{Namespace: "ns", Key: "/race", Body: "slow-writer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slowFact.CreatedAt != slowFact.ValidAt {
+		t.Fatalf("slow fact CreatedAt %v != ValidAt %v", slowFact.CreatedAt, slowFact.ValidAt)
+	}
+
+	// Verify NO revision has invalid_at < valid_at, and slowFact is the live head.
+	rows, err := db.QueryContext(ctx, `SELECT body, valid_at, invalid_at FROM memories WHERE key = '/race' ORDER BY created_at ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type rev struct {
+		body             string
+		validAt, invalid *string
+	}
+	var revs []rev
+	for rows.Next() {
+		var r rev
+		var v string
+		if err := rows.Scan(&r.body, &v, &r.invalid); err != nil {
+			t.Fatal(err)
+		}
+		r.validAt = &v
+		revs = append(revs, r)
+	}
+	if len(revs) != 2 {
+		t.Fatalf("revs = %+v, want 2", revs)
+	}
+	if revs[0].body != "fast-writer" || revs[0].invalid == nil || *revs[0].invalid < *revs[0].validAt {
+		t.Fatalf("fast-writer invalidated backwards: invalid=%v valid=%v", revs[0].invalid, revs[0].validAt)
+	}
+	if revs[1].body != "slow-writer" || revs[1].invalid != nil {
+		t.Fatalf("slow-writer should be live head: %+v", revs[1])
+	}
+	got, err := s1.Recall(ctx, "ns", "/race", 1)
+	if err != nil || len(got) != 1 || got[0].Body != "slow-writer" {
+		t.Fatalf("Recall = %+v err=%v, want slow-writer", got, err)
+	}
+}
+
+func TestDedupIgnoresExpiredAndInvalidatedAndFetchesExactKey(t *testing.T) {
+	s, db, clk := newTest(t)
+	ctx := context.Background()
+
+	// 1. Expired row must not swallow a re-write of the same content.
+	exp := clk.Now().Add(time.Hour)
+	first, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/ttl", Body: "same body", ExpiresAt: &exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Set(exp.Add(time.Minute))
+	reborn, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/ttl", Body: "same body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reborn.ID == first.ID {
+		t.Fatalf("expired revision was deduped instead of creating new live revision (%s)", first.ID)
+	}
+	facts, err := s.liveByKeys(ctx, "ns", []string{"/ttl"})
+	if err != nil || len(facts) != 1 || facts[0].ID != reborn.ID {
+		t.Fatalf("liveByKeys(/ttl) = %+v err=%v, want %s", facts, err, reborn.ID)
+	}
+
+	// 2. Invalidated row must not swallow a re-write of the same content.
+	fInv, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/inv", Body: "same inv"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, db.Rebind(`UPDATE memories SET invalid_at = $1 WHERE id = $2`),
+		store.TimeToDB(clk.Now()), fInv.ID); err != nil {
+		t.Fatal(err)
+	}
+	fNew, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/inv", Body: "same inv"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fNew.ID == fInv.ID {
+		t.Fatalf("invalidated revision was deduped instead of creating new live revision (%s)", fInv.ID)
+	}
+
+	// 3. Dedup return value must fetch exact key, never a case-insensitive LIKE sibling (/FOO vs /foo).
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/FOO", Body: "upper sibling"}); err != nil {
+		t.Fatal(err)
+	}
+	lower, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/foo", Body: "lower exact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dup, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/foo", Body: "lower exact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dup.ID != lower.ID || dup.Key != "/foo" || dup.Body != "lower exact" {
+		t.Fatalf("dedup returned wrong fact: %+v, want /foo (%s)", dup, lower.ID)
 	}
 }

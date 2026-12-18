@@ -115,14 +115,15 @@ const resolveMaxHops = 8
 const latestLivePageSQL = `
 SELECT ` + factCols + `
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key LIKE $2 ESCAPE '\' AND key > $4
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
+WHERE m.namespace_id = $1 AND m.key LIKE $2 ESCAPE '\' AND m.key > $4
+  AND m.action <> 'tombstone'
   AND (m.expiration_date IS NULL OR m.expiration_date > $3)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )
 ORDER BY m.key
 LIMIT $5`
 
@@ -922,7 +923,6 @@ func (s *Store) writeMergeRevisionTx(ctx context.Context, tx *sql.Tx, ns string,
 		}
 		attrsJSON = string(raw)
 	}
-	dbNow := store.TimeToDB(now)
 	hash := contentHash(prev.Key, prev.Body, attrsJSON)
 	// idempotent, same guard as write(): the live revision already
 	// carrying this exact content is a duplicate concurrent write -
@@ -952,10 +952,11 @@ func (s *Store) writeMergeRevisionTx(ctx context.Context, tx *sql.Tx, ns string,
 	if herr != nil || liveID != prev.ID {
 		return fmt.Errorf("%w: %s (expected predecessor %s)", ErrEntityMergeStalePlan, prev.Key, prev.ID)
 	}
-	action, err := s.liveAction(ctx, tx, nsID, prev.Key)
-	if err != nil {
-		return err
+	action := "update"
+	if liveAction == "tombstone" {
+		action = "add"
 	}
+	dbNow := store.TimeToDB(afterRevision(now, store.TimeToDB(prev.CreatedAt)))
 	if s.mergePreInvalidateHook != nil {
 		if err := s.mergePreInvalidateHook(ctx, tx, nsID, prev); err != nil {
 			return err

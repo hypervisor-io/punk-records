@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -78,9 +79,10 @@ type Server struct {
 	authzMode                   string
 
 	// clock stamps and ages the cross-namespace caches; tests replace it.
-	clock    func() time.Time
-	nsSums   *ttlCache[[]memory.NamespaceSummary] // behind /v1/namespaces and the overview
-	overview *ttlCache[*overviewData]             // behind /v1/overview
+	clock     func() time.Time
+	nsSums    *ttlCache[[]memory.NamespaceSummary] // behind /v1/namespaces and the overview
+	overview  *ttlCache[*overviewData]             // behind /v1/overview
+	brainSnap *ttlCache[brainSnapshot]             // behind /v1/brain/snapshot
 
 	// delivery serializes concurrent context deliveries sharing one
 	// delivery identity (see agent_handlers.go's deliveryMutex) so a
@@ -93,11 +95,20 @@ type Server struct {
 	// streams the per-subject+IP concurrent stream/await cap.
 	limits      Limits
 	sendLimiter *ipLimiter
+	limiterMu   sync.Mutex
+	limiters    []*ipLimiter
+	closeOnce   sync.Once
 	streams     *concurrencyLimiter
 	ipStreams   *concurrencyLimiter
 	// trustedProxies are the parsed http.trusted_proxies CIDRs; nil
 	// (the default) means X-Forwarded-For is never trusted.
 	trustedProxies []*net.IPNet
+
+	// Unexported test hooks for A2A push delivery (production keeps nil/0/false).
+	pushClient     *http.Client
+	pushAllowLocal bool
+	pushWorkers    int
+	pushQueueSize  int
 
 	// Ready reports readiness (DB reachable, registry loaded). Nil means
 	// "ready" so the skeleton stays honest before P1 wires the store.
@@ -120,6 +131,7 @@ func New(log *slog.Logger, d Deps) *Server {
 	// stream backstop, and the trusted-proxy CIDRs behind XFF handling.
 	s.limits = d.Limits.withDefaults()
 	s.sendLimiter = newSendLimiter(s.limits)
+	s.limiters = append(s.limiters, s.sendLimiter)
 	s.streams = newConcurrencyLimiter(s.limits.StreamLimit)
 	s.ipStreams = newConcurrencyLimiter(s.limits.StreamIPLimit)
 	s.trustedProxies = parseTrustedProxies(d.Limits.TrustedProxies)
@@ -127,6 +139,7 @@ func New(log *slog.Logger, d Deps) *Server {
 	now := func() time.Time { return s.clock() }
 	s.nsSums = newTTLCache[[]memory.NamespaceSummary](overviewTTL, now)
 	s.overview = newTTLCache[*overviewData](overviewTTL, now)
+	s.brainSnap = newTTLCache[brainSnapshot](overviewTTL, now)
 	s.mux.Use(middleware.RequestID)
 	s.mux.Use(middleware.Recoverer)
 	// Body cap for every JSON endpoint, installed as router middleware so
@@ -148,6 +161,9 @@ func New(log *slog.Logger, d Deps) *Server {
 					r.Get("/memories", s.handleRecall)
 					r.Delete("/memories", s.handleForget)
 					r.Get("/memories/search", s.handleSearch)
+					r.Get("/memories/explore", s.handleExplore)
+					r.Get("/memories/detail", s.handleDetail)
+					r.Get("/memories/quality", s.handleQuality)
 					r.Get("/keys", s.handleListKeys)
 					r.Get("/events", s.handleMemoryEvents)
 					r.Get("/tasks", s.handleTaskBoard)
@@ -166,6 +182,7 @@ func New(log *slog.Logger, d Deps) *Server {
 					r.Post("/messages", s.handleSendMessage)
 					r.Get("/messages", s.handleReadMessages)
 					r.Get("/messages/log", s.handleMessageLog)
+					r.Get("/handoffs", s.handleHandoffs)
 					r.Get("/messages/count", s.handleCountMessages)
 					r.Post("/messages/ack", s.handleAckMessages)
 					r.Post("/messages/release", s.handleReleaseMessages)
@@ -210,6 +227,7 @@ func New(log *slog.Logger, d Deps) *Server {
 		}
 		if s.props != nil {
 			v1.Patch("/proposals/{id}", s.handlePatchProposal)
+			v1.Post("/proposals/{id}/corrections", s.handleProposalCorrection)
 			v1.Get("/proposals", s.handleListProposals)
 		}
 		if s.reg != nil {
@@ -226,6 +244,19 @@ func New(log *slog.Logger, d Deps) *Server {
 
 // Router exposes the http.Handler for the std http.Server in cmd.
 func (s *Server) Router() http.Handler { return s.mux }
+
+// Close releases background resources (such as rate-limiter sweepers) held by
+// the Server. Safe to call more than once.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		s.limiterMu.Lock()
+		lims := append([]*ipLimiter(nil), s.limiters...)
+		s.limiterMu.Unlock()
+		for _, l := range lims {
+			l.stop()
+		}
+	})
+}
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

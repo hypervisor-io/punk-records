@@ -6,14 +6,18 @@ package mcpclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -36,13 +40,18 @@ type entry struct {
 type Pool struct {
 	log *slog.Logger
 
-	mu    sync.RWMutex
-	tools []llm.Tool
-	index map[string]entry
+	mu       sync.RWMutex
+	tools    []llm.Tool
+	index    map[string]entry
+	sessions map[string]*mcp.ClientSession
 }
 
 func NewPool(log *slog.Logger) *Pool {
-	return &Pool{log: log, index: map[string]entry{}}
+	return &Pool{
+		log:      log,
+		index:    map[string]entry{},
+		sessions: map[string]*mcp.ClientSession{},
+	}
 }
 
 // Connect dials every configured server; failures are logged and skipped.
@@ -63,13 +72,16 @@ func (p *Pool) connectOne(ctx context.Context, s config.MCPServer) error {
 	case s.Command != "":
 		transport = &mcp.CommandTransport{Command: exec.Command(s.Command, s.Args...)}
 	case s.URL != "":
-		hc := http.DefaultClient
+		var tok string
 		if s.Token != "" {
-			tok := os.Getenv(s.Token)
+			tok = os.Getenv(s.Token)
 			if tok == "" {
 				return fmt.Errorf("token env %s empty", s.Token)
 			}
-			hc = &http.Client{Transport: bearerTransport{tok: tok}}
+		}
+		hc, err := newMCPHTTPClient(s.URL, tok, nil)
+		if err != nil {
+			return err
 		}
 		transport = &mcp.StreamableClientTransport{Endpoint: s.URL, HTTPClient: hc}
 	default:
@@ -83,16 +95,90 @@ func (p *Pool) connectOne(ctx context.Context, s config.MCPServer) error {
 	return p.AddSession(ctx, s.Name, session)
 }
 
-type bearerTransport struct{ tok string }
+func newMCPBaseTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	t.ResponseHeaderTimeout = 30 * time.Second
+	return t
+}
+
+func newMCPHTTPClient(endpoint, tok string, base http.RoundTripper) (*http.Client, error) {
+	origin, err := url.Parse(endpoint)
+	if err != nil || (!strings.EqualFold(origin.Scheme, "http") && !strings.EqualFold(origin.Scheme, "https")) || origin.Host == "" {
+		return nil, fmt.Errorf("mcp: invalid endpoint url %q", endpoint)
+	}
+	if base == nil {
+		base = newMCPBaseTransport()
+	}
+	rt := base
+	if tok != "" {
+		rt = bearerTransport{tok: tok, origin: origin, base: base}
+	}
+	return &http.Client{
+		// Do not set Client.Timeout: long-lived MCP SSE/streaming responses
+		// outlive a per-request total timeout; dial + header timeouts on
+		// Transport bound connection stalls instead.
+		Transport: rt,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("mcp: too many redirects")
+			}
+			if !sameOrigin(origin, req.URL) {
+				req.Header.Del("Authorization")
+				return fmt.Errorf("mcp: refusing cross-origin redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+			}
+			return nil
+		},
+	}, nil
+}
+
+func canonicalHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	return host
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && canonicalHostPort(a) == canonicalHostPort(b)
+}
+
+type bearerTransport struct {
+	tok    string
+	origin *url.URL
+	base   http.RoundTripper
+}
 
 func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
+	if b.origin == nil || !sameOrigin(b.origin, r.URL) {
+		r.Header.Del("Authorization")
+		return nil, fmt.Errorf("mcp: refusing bearer token for cross-origin or downgraded request to %s://%s", r.URL.Scheme, r.URL.Host)
+	}
 	r.Header.Set("Authorization", "Bearer "+b.tok)
-	return http.DefaultTransport.RoundTrip(r)
+	rt := b.base
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(r)
 }
 
 // AddSession registers a live session's tools under the server namespace.
-// Exported so tests can wire in-memory servers.
+// If a session with the same name already exists, it is replaced, its stale
+// tools are removed, and the prior session is closed. Exported so tests can
+// wire in-memory servers.
 func (p *Pool) AddSession(ctx context.Context, name string, session *mcp.ClientSession) error {
 	res, err := session.ListTools(ctx, nil)
 	if err != nil {
@@ -100,7 +186,27 @@ func (p *Pool) AddSession(ctx context.Context, name string, session *mcp.ClientS
 		return fmt.Errorf("list tools: %w", err)
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.index == nil {
+		p.index = map[string]entry{}
+	}
+	if p.sessions == nil {
+		p.sessions = map[string]*mcp.ClientSession{}
+	}
+	oldSession := p.sessions[name]
+	prefix := name + "__"
+	for k := range p.index {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.index, k)
+		}
+	}
+	kept := p.tools[:0]
+	for _, t := range p.tools {
+		if !strings.HasPrefix(t.Name, prefix) {
+			kept = append(kept, t)
+		}
+	}
+	p.tools = kept
+	p.sessions[name] = session
 	for _, t := range res.Tools {
 		full := name + "__" + t.Name
 		schema, err := json.Marshal(t.InputSchema)
@@ -111,6 +217,10 @@ func (p *Pool) AddSession(ctx context.Context, name string, session *mcp.ClientS
 		p.tools = append(p.tools, llm.Tool{Name: full, Description: t.Description, Schema: schema})
 	}
 	sort.Slice(p.tools, func(i, j int) bool { return p.tools[i].Name < p.tools[j].Name })
+	p.mu.Unlock()
+	if oldSession != nil && oldSession != session {
+		_ = oldSession.Close()
+	}
 	p.log.Info("mcp server connected", "name", name, "tools", len(res.Tools))
 	return nil
 }

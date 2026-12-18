@@ -127,7 +127,7 @@ No extension-only client is simulated as a subprocess hook.
 | Codex | Catch-up: `SessionStart` (`startup/resume`), `UserPromptSubmit`; continuation/wait: `Stop`; opt-in native idle wake with `--wake` (same events, plus `SessionEnd` stop) | same nested context; Stop JSON `decision:block`, `reason`; wake: `turn/start` nudge through the owning daemon's `app-server proxy`, idle threads only | Punk cap and `stop_hook_active`; no documented client loop cap; token-based output spill can still occur; wake defers while the thread is busy, Unix-only, shared-daemon launches only | [hooks](https://developers.openai.com/codex/hooks), checked 0.156.1; capture fixtures also 0.153.4; wake live-proven 0.157.1 in an isolated session |
 | Cursor | Catch-up: `sessionStart`; continuation/wait: `stop` | `additional_context`; `followup_message` | Punk cap plus client default loop limit 5; **no inbox context on beforeSubmitPrompt** | [hooks](https://cursor.com/docs/agent/hooks); minimum not established |
 | Copilot CLI | Catch-up: `SessionStart`; continuation/wait: `Stop` (PascalCase aliases) | flat `additionalContext`; `decision:block`, `reason` | Punk cap, `stop_hook_active`, client 8-block guard; command-hook UserPromptSubmit output is dropped, so no per-turn catch-up there | [hooks](https://docs.github.com/en/copilot/reference/hooks-reference); minimum not established |
-| Antigravity | Catch-up: every `PreInvocation`; continuation: `Stop` | `injectSteps[].ephemeralMessage`; `decision:continue` **with reason**; idle Stop `decision:allow` | Punk cap; event supplied through `--event`; no client cap or idle-wake API claimed | [hooks](https://antigravity.google/docs/hooks); minimum not established |
+| Antigravity | Every `PreInvocation` and eligible `Stop` | `injectSteps[].systemMessage.systemMessage` for context. Stop returns `continue` with a reason on delivery and `allow` otherwise. | The continuation cap and `continuationActive` guard prevent repeated delivery. An explicit `--event` overrides `hookEventName`. | [hooks](https://antigravity.google/docs/hooks); minimum not established |
 | Hermes | Catch-up: every `pre_llm_call` | flat `context` | No continuation or wake; memory's first-turn gate does not gate inbox delivery. CLI/Gateway use shell hooks; the Desktop backend runs the generated plugin instead (P4-F) | [hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks); minimum not established |
 | Cline | Catch-up: `TaskStart`, `UserPromptSubmit` | one `cancel:false`, `contextModification` JSON, composed with memory | No stop/wake; native file hooks; combined context below 50,000 characters; Windows runtime not live-tested | **4.1.20+** fixes dropped context, [sources below](#cline-file-hooks-catch-up-only) |
 | Pi | Catch-up: `before_agent_start`; idle wake after SSE hint / `agent_settled` | custom `message`; object-form `pi.sendMessage(...,{deliverAs:"followUp",triggerTurn:true})` | Wake cap 5/10 min; synchronous enqueue ACK is host handoff, not model completion; context-return ACK deferred | [extension API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md); minimum not established |
@@ -1182,9 +1182,11 @@ the public hook documentation now redirects.
 `punk connect opencode` generates a managed plugin
 (`internal/hookcli/opencode_plugin.go`) that already captures session
 events and injects project memory. The messaging bridge is part of that
-same generated file and activates **only when the OpenCode process runs
-with `PUNK_MESSAGING=1`**; without it the plugin behaves exactly as
-before.
+same generated file. Set the plugin default with `punk connect opencode
+--messaging --verify`, or start OpenCode with `PUNK_MESSAGING=1`. A nonempty
+environment setting overrides the installed default. Use `punk doctor
+opencode --messaging` to check the installation and server tools, then
+[check the live listener](#opencode-quickstart-enable-bind-verify).
 
 **OpenCode 1.x and 2.x (OC2).** The generated file is one artifact that
 loads on both major versions: it exports the 1.x entry point

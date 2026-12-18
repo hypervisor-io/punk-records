@@ -2,13 +2,11 @@ package hookcli
 
 import "encoding/json"
 
-// Antigravity inbox adapter (M7). Contract: antigravity.google/docs/
-// hooks, fetched 2026-09-25 (see /research/hook-clients/antigravity in
-// the punk-agent-messaging namespace):
+// Antigravity inbox adapter (M7). Contract: Antigravity hooks.md:
 //
-//   - PreInvocation output {"injectSteps": [{"ephemeralMessage":
-//     <text>}]} injects a transient system message before the model
-//     call. PreInvocation fires before EVERY model invocation
+//   - PreInvocation output {"injectSteps": [{"systemMessage":
+//     {"systemMessage": <text>}}]} injects a system message before the
+//     model call. PreInvocation fires before EVERY model invocation
 //     (invocationNum is 0-indexed per call), so unlike the capture
 //     path's invocationNum==0 gate (translateAntigravity, normalize.go)
 //     the inbox injects on every invocation while unread messages
@@ -16,26 +14,22 @@ import "encoding/json"
 //     carries only the routing identity block. injectSteps is Optional;
 //     silence is valid on every other event.
 //   - Stop output decision is REQUIRED: "continue" prevents the stop
-//     and re-enters the execution loop, any other value allows it
-//     (docs' own wording). reason is the ONLY message carrier: "if
-//     decision is continue, this message is injected as a system
-//     message" - a bare {"decision":"continue"} would re-enter the loop
-//     with no content, so the continuation reply is always
+//     and re-enters the execution loop, any other value allows it.
+//     reason is the ONLY message carrier: "if decision is continue, this
+//     message is injected as a system message" - a bare
+//     {"decision":"continue"} would re-enter the loop with no content, so
+//     the continuation reply is always
 //     {"decision":"continue","reason":<rendered>}. The fail-open and
 //     not-delivered answer is {"decision":"allow"}, printed on every
 //     Stop invocation exactly like printAntigravityStopReply does for
 //     the capture path (hookcli.go).
-//   - Antigravity documents NO loop cap and has no stop_hook_active
-//     equivalent; punk's own continuation cap is the only guard. The
-//     Stop input's fullyIdle (false while background tasks run) is
-//     parsed into InboxPayload by the built-in parser but not gated on
-//     here: the docs do not forbid continuing with background tasks
-//     running, and the messages are addressed to the session, not to a
-//     task.
-//   - The event never comes from the payload (Antigravity payloads do
-//     not name it); cmdHookInbox's --event flag carries it, baked into
-//     the hook entry by punkInboxHookCommand (inbox_wire.go), the same
-//     workaround ConnectAntigravity uses for capture.
+//   - Antigravity Stop payloads carry continuationActive (true while the
+//     agent is doing work that a Stop hook asked for in this turn). When
+//     continuationActive is true, Stop refuses to continue (returns
+//     {"decision":"allow"}) and antigravityInboxCanCarry prevents
+//     leasing messages it will not deliver.
+//   - --event wins when supplied; otherwise parseAntigravityInboxPayload
+//     reads hookEventName from the native payload.
 
 func init() {
 	RegisterInboxClient(InboxClient{
@@ -48,16 +42,17 @@ func init() {
 }
 
 // antigravityInboxCanCarry: PreInvocation carries injectSteps on every
-// fire; Stop carries content only inside a continuation's reason. A
-// Stop whose continuation was refused (cap) must not lease messages it
-// would then have to leave undelivered - they wait for the next
-// PreInvocation instead.
+// fire; Stop carries content only inside a continuation's reason, and
+// only when continuationActive is false. A Stop whose continuation was
+// refused (cap or continuationActive) must not lease messages it would
+// then have to leave undelivered - they wait for the next PreInvocation
+// instead.
 func antigravityInboxCanCarry(p InboxPayload, cont bool) bool {
 	switch p.Event {
 	case "PreInvocation":
 		return true
 	case "Stop":
-		return cont
+		return cont && !p.ContinuationActive
 	}
 	return false
 }
@@ -75,7 +70,7 @@ func replyAntigravityInbox(req InboxReplyRequest) InboxReply {
 		// decision is Required on Stop on every path - delivered or
 		// not, fail-open included (mirrors printAntigravityStopReply's
 		// "never leave a blocking hook hanging" discipline).
-		if d.Rendered != "" && d.Continue {
+		if d.Rendered != "" && d.Continue && !req.Payload.ContinuationActive {
 			return InboxReply{Out: antigravityJSONLine(map[string]any{
 				"decision": "continue", "reason": d.Rendered}), Delivered: true}
 		}
@@ -86,7 +81,9 @@ func replyAntigravityInbox(req InboxReplyRequest) InboxReply {
 			return InboxReply{}
 		}
 		return InboxReply{Out: antigravityJSONLine(map[string]any{
-			"injectSteps": []map[string]string{{"ephemeralMessage": text}},
+			"injectSteps": []map[string]any{
+				{"systemMessage": map[string]string{"systemMessage": text}},
+			},
 		}), Delivered: d.Rendered != ""}
 	}
 	return InboxReply{}

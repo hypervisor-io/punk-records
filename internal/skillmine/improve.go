@@ -645,13 +645,13 @@ type OutcomeChecker interface {
 type DefaultOutcomeChecker struct{}
 
 func (DefaultOutcomeChecker) CheckOutcome(_ context.Context, in OutcomeInput) (OutcomeVerdict, error) {
-	citations := true
+	resolved := 0
 	for _, c := range in.Runs {
-		if c.Run == nil {
-			citations = false
-			break
+		if c.Run != nil {
+			resolved++
 		}
 	}
+	citations := resolved == len(in.Runs)
 	identity := in.BaseIdentity != "" && in.CurrentIdentity == in.BaseIdentity
 	wellFormed := in.ProposedBody != "" && in.BaseBody != "" &&
 		in.ProposedBody != in.BaseBody &&
@@ -686,7 +686,7 @@ func (DefaultOutcomeChecker) CheckOutcome(_ context.Context, in OutcomeInput) (O
 		DraftWellFormed:  &wellFormed,
 		EvidenceSupports: &supports,
 		Justification: fmt.Sprintf("%d/%d citations resolved, identity match %t, draft %d runes, %s",
-			len(in.Runs), len(in.Runs), identity, utf8.RuneCountInString(in.ProposedBody), evalNote),
+			resolved, len(in.Runs), identity, utf8.RuneCountInString(in.ProposedBody), evalNote),
 	}, nil
 }
 
@@ -958,7 +958,7 @@ func ApplySkillProposal(ctx context.Context, mem *memory.Store, props *policy.Pr
 	if err := mem.SetSkillActive(ctx, ns, pr.Target, params.BaseVersion, false); err != nil {
 		return fmt.Errorf("apply skill proposal %s: deactivate base %s: %w", pr.ID, params.BaseVersion, err)
 	}
-	if _, err := props.UpdateStatus(ctx, pr.ID, "approved", appliedRefPrefix+pr.Target+"@"+params.ProposedVersion); err != nil {
+	if err := props.RecordApplication(ctx, pr.ID, "skillmine", appliedRefPrefix+pr.Target+"@"+params.ProposedVersion); err != nil {
 		return fmt.Errorf("apply skill proposal %s: mark applied: %w", pr.ID, err)
 	}
 	return nil

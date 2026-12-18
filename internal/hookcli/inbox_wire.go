@@ -2,7 +2,6 @@ package hookcli
 
 import (
 	"fmt"
-	"strings"
 )
 
 // inbox_wire.go holds the connect-side helpers every client's
@@ -28,13 +27,13 @@ import (
 // every other command builder so isPunkManagedInbox's optional-quote
 // tolerance applies identically on a later run.
 func punkInboxHookCommand(punkPath, client, mode, event, serverURL, ns string) string {
-	cmd := fmt.Sprintf("%s hook inbox --client %s --mode %s", quotePunkPath(punkPath), client, mode)
+	cmd := fmt.Sprintf("%s hook inbox --client %s --mode %s", ShellQuote(punkPath), client, mode)
 	if event != "" {
 		cmd += " --event " + event
 	}
-	cmd += " --url " + serverURL
+	cmd += " --url " + ShellQuote(serverURL)
 	if ns != "" {
-		cmd += " --ns " + ns
+		cmd += " --ns " + ShellQuote(ns)
 	}
 	return cmd + " --messaging"
 }
@@ -52,47 +51,7 @@ func punkInboxHookCommand(punkPath, client, mode, event, serverURL, ns string) s
 // deliberately NOT pinned: a stale entry from an older punk version is
 // still ours and gets replaced.
 func isPunkManagedInbox(cmd, punkPath, client string) bool {
-	from := " --client " + client
-	if idx := strings.Index(cmd, punkPath); idx >= 0 {
-		rest := cmd[idx+len(punkPath):]
-		rest = strings.TrimPrefix(rest, `"`)
-		const tok = " hook inbox"
-		if strings.HasPrefix(rest, tok) {
-			after := rest[len(tok):]
-			if strings.HasPrefix(after, from) {
-				tail := after[len(from):]
-				if tail == "" {
-					return true
-				}
-				switch tail[0] {
-				case ' ', '\t':
-					return true
-				}
-			}
-		}
-	}
-
-	marker := "punk hook inbox" + from
-	idx := strings.Index(cmd, marker)
-	if idx < 0 {
-		return false
-	}
-	if idx != 0 {
-		switch cmd[idx-1] {
-		case '/', '\\', '"':
-		default:
-			return false
-		}
-	}
-	tail := cmd[idx+len(marker):]
-	if tail != "" {
-		switch tail[0] {
-		case ' ', '\t':
-		default:
-			return false
-		}
-	}
-	return true
+	return matchPunkCommand(cmd, punkPath, " hook inbox", " --client "+client)
 }
 
 // mergeInboxFlatEntries returns one flat-shape event's entry list with

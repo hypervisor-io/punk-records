@@ -243,7 +243,7 @@ func nativeExpectedReply(client, text string, stop bool) string {
 		case "copilot":
 			reply = map[string]any{"additionalContext": text}
 		case "antigravity":
-			reply = map[string]any{"injectSteps": []map[string]string{{"ephemeralMessage": text}}}
+			reply = map[string]any{"injectSteps": []map[string]any{{"systemMessage": map[string]string{"systemMessage": text}}}}
 		case "hermes":
 			reply = map[string]any{"context": text}
 		case "cline":

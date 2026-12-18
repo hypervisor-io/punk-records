@@ -488,6 +488,7 @@ type CodexHookRegistration struct {
 // could not be inspected; callers must treat that scope as unknown,
 // never as absent or unpinned.
 type CodexHookScope struct {
+	Messaging     bool
 	File          string
 	Installed     bool
 	Registrations []CodexHookRegistration
@@ -519,6 +520,7 @@ func inspectCodexHookScope(hooksPath, punkPath string) CodexHookScope {
 			return sc
 		}
 	}
+	sc.Messaging = hasClaudeShapedInbox(hooksAny, punkPath, "codex")
 	// Canonical events first, then any further keys the file holds in
 	// sorted order: a punk-managed group registered under an unexpected
 	// event name is still a capture destination.

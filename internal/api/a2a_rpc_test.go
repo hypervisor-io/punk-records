@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +58,7 @@ func a2aServer(t *testing.T) *Server {
 		DefaultBudget: task.Budget{Tokens: 1000, ToolCalls: 10, WallMS: 60000, Subagents: 1},
 	})
 	s.MountAgentCard("v1.0.0")
+	t.Cleanup(s.Close)
 	return s
 }
 
@@ -292,4 +295,154 @@ func TestA2AAgentCard(t *testing.T) {
 	if !found {
 		t.Fatalf("want database skill in card, got %+v", card.Skills)
 	}
+}
+
+func TestA2AStreamConcurrencyCapAndBlockingCap(t *testing.T) {
+	s := a2aServer(t)
+	s.streams = newConcurrencyLimiter(1)
+
+	res, _ := callA2A(t, s, a2a.MethodMessageSend, a2a.SendMessageParams{Message: textMessage("open task")})
+	var tk a2a.Task
+	_ = json.Unmarshal(res, &tk)
+
+	// 1. Open one streaming resubscribe so it holds the stream slot.
+	ctx, cancel := context.WithCancel(context.Background())
+	praw, _ := json.Marshal(a2a.TaskIDParams{ID: tk.ID})
+	body, _ := json.Marshal(a2a.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: a2a.MethodTasksResubscribe, Params: praw})
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(body)).WithContext(ctx)
+	pr, pw := io.Pipe()
+	rec := &streamRecorder{ResponseRecorder: httptest.NewRecorder(), w: pw}
+	done := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(rec, req)
+		_ = pw.Close()
+		close(done)
+	}()
+	// Read initial snapshot frame before testing concurrency cap.
+	buf := make([]byte, 512)
+	if _, err := pr.Read(buf); err != nil {
+		t.Fatalf("initial stream snapshot read failed: %v", err)
+	}
+
+	// Second concurrent stream/resubscribe must return 429.
+	overStreamBody, _ := json.Marshal(a2a.Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: a2a.MethodTasksResubscribe, Params: praw})
+	overRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(overRec, httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(overStreamBody)))
+	if overRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-cap A2A stream = %d, want 429: %s", overRec.Code, overRec.Body.String())
+	}
+
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	// 2. Blocking message/send shares acquireStream cap too.
+	s.streams = newConcurrencyLimiter(1)
+	braw, _ := json.Marshal(a2a.SendMessageParams{
+		Message:       textMessage("blocking"),
+		Configuration: &a2a.SendMessageConfig{Blocking: true},
+	})
+	bbody, _ := json.Marshal(a2a.Request{JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: a2a.MethodMessageSend, Params: braw})
+	bctx, bcancel := context.WithCancel(context.Background())
+	defer bcancel()
+	bdone := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(bbody)).WithContext(bctx))
+		close(bdone)
+	}()
+	waitKey := InboxStreamKey("", "", "a2a-wait")
+	deadline := time.Now().Add(2 * time.Second)
+	for s.streams.inUse(waitKey) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("blocking message/send never acquired wait slot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	overWait := httptest.NewRecorder()
+	s.Router().ServeHTTP(overWait, httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(bbody)))
+	if overWait.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-cap blocking A2A send = %d, want 429: %s", overWait.Code, overWait.Body.String())
+	}
+	bcancel()
+	<-bdone
+}
+
+func TestA2AStreamPreHeaderErrorIsJSONRPC(t *testing.T) {
+	s := a2aServer(t)
+	events, cancel := s.bus.Subscribe()
+	defer cancel()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", nil)
+	s.a2aStream(rec, req, json.RawMessage(`1`), "nonexistent-task-id", events)
+	if ct := rec.Header().Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("error wrote SSE header %q instead of JSON-RPC error", ct)
+	}
+	var resp a2a.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error == nil {
+		t.Fatalf("expected valid JSON-RPC error response, got %q (%v)", rec.Body.String(), err)
+	}
+}
+
+func TestA2AStreamKeepaliveClosesOnKeyRevocation(t *testing.T) {
+	old := a2aKeepalive
+	a2aKeepalive = 30 * time.Millisecond
+	t.Cleanup(func() { a2aKeepalive = old })
+
+	s, keys, _ := inventoryServer(t, true)
+	t.Cleanup(s.Close)
+	ctx := context.Background()
+	aliceTok, err := keys.Create(ctx, "alice-key", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keys.Create(ctx, "bob-key", "bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create open task via A2A.
+	sendRaw, _ := json.Marshal(a2a.SendMessageParams{Message: textMessage("stream revoke")})
+	sendBody, _ := json.Marshal(a2a.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: a2a.MethodMessageSend, Params: sendRaw})
+	sendReq := httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(sendBody))
+	sendReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	sendRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(sendRec, sendReq)
+	var sendResp a2a.Response
+	_ = json.Unmarshal(sendRec.Body.Bytes(), &sendResp)
+	b, _ := json.Marshal(sendResp.Result)
+	var tk a2a.Task
+	_ = json.Unmarshal(b, &tk)
+
+	// Subscribe SSE stream as alice.
+	resubRaw, _ := json.Marshal(a2a.TaskIDParams{ID: tk.ID})
+	resubBody, _ := json.Marshal(a2a.Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: a2a.MethodTasksResubscribe, Params: resubRaw})
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/a2a", bytes.NewReader(resubBody)).WithContext(sctx)
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	pr, pw := io.Pipe()
+	rec := &streamRecorder{ResponseRecorder: httptest.NewRecorder(), w: pw}
+	done := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(rec, req)
+		_ = pw.Close()
+		close(done)
+	}()
+
+	// Drain pipe continuously in background so keepalive writes don't block.
+	drainDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, pr)
+		close(drainDone)
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	if err := keys.Revoke(ctx, "alice-key"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("idle A2A stream did not close on keepalive after key revocation")
+	}
+	<-drainDone
 }

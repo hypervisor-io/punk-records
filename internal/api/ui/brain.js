@@ -7,16 +7,22 @@ import {
 
 const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const canvas = document.getElementById('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setClearColor(0x050507, 1);
-renderer.toneMapping = THREE.NoToneMapping;
+// Authentication, activity and navigation must work without WebGL.
+let renderer = null;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+} catch {
+  canvas.hidden = true;
+}
+renderer?.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer?.setClearColor(0x050507, 1);
+if (renderer) renderer.toneMapping = THREE.NoToneMapping;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 50);
 const rig = new THREE.Group();
 rig.rotation.x = -Math.PI / 2; // mesh is z-up
 scene.add(rig);
-function resize() { renderer.setSize(window.innerWidth, window.innerHeight, false); camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); }
+function resize() { renderer?.setSize(window.innerWidth, window.innerHeight, false); camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); }
 window.addEventListener('resize', resize); resize();
 
 export const activity = new Float32Array(MAX_REGIONS);
@@ -59,6 +65,7 @@ const signals = [];          // { path: number[], t: 0..1, opacity }
 let signalPoints;
 
 export const ready = (async () => {
+  if (!renderer) return;
   const buf = await (await fetch('/brain/mesh/brain.bin')).arrayBuffer();
   const mesh = decodeMesh(buf);
   const geo = new THREE.BufferGeometry();
@@ -232,7 +239,7 @@ function frame(now) {
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+if (renderer) requestAnimationFrame(frame);
 
 const token = () => localStorage.getItem('amk') || '';
 const headers = () => (token() ? { Authorization: 'Bearer ' + token() } : {});
@@ -241,7 +248,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 const metaEl = $('#meta'), stateEl = $('#logState'), rowsEl = $('#rows'), legendEl = $('#legendList'), labelsEl = $('#labels');
 const tip = $('#tip'), tipName = $('#tipName'), tipBody = $('#tipBody');
 
-let snapshot = { version: '', namespaces: [] };
+let snapshot = { namespaces: [] };
 let order = [];
 let rows = [];
 const eventTimes = [];
@@ -249,22 +256,48 @@ const eventTimes = [];
 function slotOf(ns) {
   if (!ns) return -1;
   let i = order.indexOf(ns);
-  if (i < 0) { order.push(ns); i = order.length - 1; renderLegend(); scheduleSnapshot(2000); }
+  if (i < 0) { order.push(ns); i = order.length - 1; renderLegend(); renderMeta(); scheduleSnapshot(2000); }
   return i;
 }
 
+let accessDenied = false;
+const streamController = new AbortController();
+function needsLogin(response) {
+  if (response.status !== 401 && response.status !== 403) return false;
+  accessDenied = true;
+  streamController.abort();
+  $('#consoleLink').textContent = 'Sign in to the console';
+  metaEl.textContent = response.status === 401 ? 'Sign in to view live activity.' : 'This key cannot view live activity.';
+  stateEl.textContent = 'access required';
+  rowsEl.textContent = legendEl.textContent = labelsEl.textContent = '';
+  tip.hidden = true;
+  order = []; rows = []; snapshot = {namespaces:[]};
+  return true;
+}
+
 async function loadSnapshot() {
+  if (accessDenied) return;
   const r = await fetch('/v1/brain/snapshot', { headers: headers() });
+  if (needsLogin(r) || accessDenied) return;
   if (!r.ok) throw new Error('snapshot ' + r.status);
-  snapshot = await r.json();
+  const data = await r.json();
+  if (accessDenied) return;
+  snapshot = data;
   for (const n of snapshot.namespaces) if (!order.includes(n.name)) order.push(n.name);
-  snapshot.namespaces.forEach((n) => { const s = order.indexOf(n.name); const want = seedActivity(n.writes_5m); if (activity[s] < want) activity[s] = want; });
+  snapshot.namespaces.forEach((n) => {
+    const s = order.indexOf(n.name);
+    const want = seedActivity(n.writes_5m);
+    if (s >= 0 && s < MAX_REGIONS && activity[s] < want) activity[s] = want;
+  });
   renderLegend();
   renderMeta();
 }
 
 function renderMeta() {
-  metaEl.innerHTML = `${esc(snapshot.version || 'dev')} · ${order.length} regions · ${eventTimes.length} events/min · <a href="/brain/mesh/NOTICE">Mesh: BodyParts3D</a>`;
+  if (accessDenied || snapshot.version === undefined) return;
+  const overflow = Math.max(0, order.length - MAX_REGIONS);
+  const regionsText = overflow ? `${MAX_REGIONS}/${order.length} regions (+${overflow} overflow)` : `${order.length} regions`;
+  metaEl.innerHTML = `${esc(snapshot.version || 'dev')} · ${regionsText} · ${eventTimes.length} events/min · <a href="/brain/mesh/NOTICE">Mesh: BodyParts3D</a>`;
 }
 
 let snapshotTimer = null;
@@ -299,10 +332,11 @@ function renderRows() {
 
 async function streamEvents() {
   let backoff = 1000;
-  for (;;) {
+  while (!accessDenied) {
     try {
       stateEl.textContent = 'connecting'; stateEl.className = '';
-      const r = await fetch('/v1/brain/events', { headers: { ...headers(), Accept: 'text/event-stream' } });
+      const r = await fetch('/v1/brain/events', { signal:streamController.signal, headers: { ...headers(), Accept: 'text/event-stream' } });
+      if (needsLogin(r) || accessDenied) return;
       if (!r.ok || !r.body) throw new Error('events ' + r.status);
       backoff = 1000;
       const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
@@ -318,6 +352,7 @@ async function streamEvents() {
       }
       throw new Error('stream closed');
     } catch {
+      if (accessDenied) return;
       stateEl.textContent = `reconnecting in ${backoff / 1000}s`; stateEl.className = 'warn';
       await new Promise((res) => setTimeout(res, backoff));
       backoff = Math.min(15000, backoff * 2);
@@ -335,9 +370,10 @@ function renderLegend() {
     const n = nsInfo(name);
     const li = document.createElement('li');
     li.tabIndex = 0; li.dataset.slot = String(slot);
+    if (slot >= MAX_REGIONS) li.title = 'Activity tracking limited to first ' + MAX_REGIONS + ' regions';
     li.innerHTML = '<span class="sw"></span><span class="name"></span><span class="bar"><i></i></span><span class="meta"></span>';
     li.querySelector('.name').textContent = name;
-    li.querySelector('.meta').textContent = `${n.members.length}p ${n.claims.length}c ${n.tasks.done}/${n.tasks.total}t`;
+    li.querySelector('.meta').textContent = `${n.members.length} agents · ${n.claims.length} claims · ${n.tasks.done}/${n.tasks.total} tasks done`;
     li.addEventListener('pointerenter', (e) => showTip(slot, e.clientX, e.clientY));
     li.addEventListener('pointerleave', hideTip);
     li.addEventListener('focus', () => { const r = li.getBoundingClientRect(); showTip(slot, r.right, r.top); });
@@ -367,6 +403,7 @@ const labelEls = new Map();
 function updateLabels() {
   const seen = new Set();
   order.forEach((name, slot) => {
+    if (slot >= MAX_REGIONS) return;
     const g = glow(activity[slot]);
     if (g < 0.15) return;
     const a = slotAnchor(slot);
@@ -385,7 +422,8 @@ function updateLabels() {
 
 function updateLegend() {
   for (const li of legendEl.children) {
-    const g = glow(activity[Number(li.dataset.slot)]);
+    const slot = Number(li.dataset.slot);
+    const g = slot >= 0 && slot < MAX_REGIONS ? glow(activity[slot]) : 0;
     li.querySelector('.bar i').style.width = (g * 100).toFixed(0) + '%';
     li.querySelector('.sw').style.opacity = (0.15 + 0.85 * g).toFixed(2);
   }
@@ -404,5 +442,20 @@ hooks.onFrame = (dt) => {
 };
 
 renderRows();
-ready.then(() => loadSnapshot()).then(() => setInterval(() => loadSnapshot().catch(() => {}), 30000)).catch(() => { stateEl.textContent = 'snapshot unavailable'; stateEl.className = 'warn'; });
+function refreshSnapshot() {
+  if (accessDenied) return;
+  loadSnapshot().catch(() => {
+    if (!accessDenied) metaEl.textContent = 'Snapshot unavailable. Retrying…';
+  });
+}
+refreshSnapshot();
+ready.catch(() => {
+  if (!accessDenied) metaEl.textContent = 'Visualization unavailable. Open the console to continue.';
+});
+setInterval(refreshSnapshot, 30000);
+if (!renderer) setInterval(() => {
+  const cutoff = performance.now() - 60000;
+  while (eventTimes.length && eventTimes[0] < cutoff) eventTimes.shift();
+  renderMeta();
+}, 1000);
 streamEvents();

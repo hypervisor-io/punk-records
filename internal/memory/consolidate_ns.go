@@ -82,11 +82,18 @@ func (s *Store) ArchiveName(ctx context.Context, ns string, now time.Time) (stri
 }
 
 func (s *Store) namespaceHasRows(ctx context.Context, name string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT 1 FROM agent_messages WHERE namespace = $1 LIMIT 1`), name).Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
 	id, ok, err := s.namespaceID(ctx, name)
 	if err != nil || !ok {
 		return false, err
 	}
-	var one int
 	err = s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT 1 FROM memories WHERE namespace_id = $1 LIMIT 1`), id).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -271,6 +278,10 @@ func (s *Store) RestoreArchive(ctx context.Context, archive, by string) (string,
 			      AND l2.link_type = memory_links.link_type)`), ns, archive); err != nil {
 			return fmt.Errorf("restore: move links: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(
+			`DELETE FROM memory_links WHERE namespace = $1`), archive); err != nil {
+			return fmt.Errorf("restore: delete duplicate archive links: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -394,15 +405,16 @@ func (s *Store) LiveFactsPage(ctx context.Context, ns, prefix, cursor string, li
 const liveFactsPageSQL = `
 SELECT ` + factCols + `
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key LIKE $2 ESCAPE '\' AND key > $4
-      AND ($6 = '' OR key NOT LIKE $6 ESCAPE '\')
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
+WHERE m.namespace_id = $1 AND m.key LIKE $2 ESCAPE '\' AND m.key > $4
+  AND ($6 = '' OR m.key NOT LIKE $6 ESCAPE '\')
+  AND m.action <> 'tombstone'
   AND (m.expiration_date IS NULL OR m.expiration_date > $3)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )
 ORDER BY m.key
 LIMIT $5`
 
@@ -460,7 +472,8 @@ func (s *Store) NamespaceMarks(ctx context.Context) (map[string]NamespaceMark, e
 		WHERE m.key IN ($1, $2)
 		  AND NOT EXISTS (SELECT 1 FROM memories newer
 		      WHERE newer.namespace_id = m.namespace_id AND newer.key = m.key
-		        AND newer.created_at > m.created_at)`),
+		        AND newer.created_at >= m.created_at
+		        AND (newer.created_at > m.created_at OR newer.id > m.id))`),
 		ConsolidatedStatusKey, ArchiveSourceKey)
 	if err != nil {
 		return nil, fmt.Errorf("namespace marks: %w", err)

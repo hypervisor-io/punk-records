@@ -161,26 +161,23 @@ func TestRunFromAntigravityPostToolUseAlwaysRepliesEmptyObjectEvenOnFailure(t *t
 	}
 }
 
-// TestRunFromAntigravityPreInvocationStaysQuietOnFailure verifies
-// PreInvocation prints NOTHING when its own translation fails - unlike
-// PostToolUse and Stop, PreInvocation's injectSteps output is optional, so
-// there is no Required reply to print unconditionally, mirroring how
-// Cursor's five non-blocking events never get a reply at all.
-func TestRunFromAntigravityPreInvocationStaysQuietOnFailure(t *testing.T) {
+// TestRunFromAntigravitySessionStartStaysQuietOnFailure verifies
+// SessionStart prints nothing when its translation fails - injectSteps
+// output is optional.
+func TestRunFromAntigravitySessionStartStaysQuietOnFailure(t *testing.T) {
 	var out, errw bytes.Buffer
-	if err := RunFromAntigravity("PreInvocation", strings.NewReader(`{not valid`), "http://127.0.0.1:1", "", &out, &errw); err != nil {
+	if err := RunFromAntigravity("SessionStart", strings.NewReader(`{not valid`), "http://127.0.0.1:1", "", &out, &errw); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 {
-		t.Fatalf("PreInvocation malformed stdin must print nothing, got: %s", out.String())
+		t.Fatalf("SessionStart malformed stdin must print nothing, got: %s", out.String())
 	}
 }
 
-// TestRunFromAntigravityPreInvocationInjectsOnFirstCallOnly verifies
-// context injection fires (injectSteps with an ephemeralMessage) on
-// invocationNum==0 and stays silent on a later invocation in the same
-// conversation - the stateless once-per-conversation gate.
-func TestRunFromAntigravityPreInvocationInjectsOnFirstCallOnly(t *testing.T) {
+// TestRunFromAntigravitySessionStartInjectsSystemMessage verifies
+// SessionStart forwards the SessionStart envelope and emits
+// {"injectSteps":[{"systemMessage":{"systemMessage":...}}]}.
+func TestRunFromAntigravitySessionStartInjectsSystemMessage(t *testing.T) {
 	var hookCalls, ctxCalls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -199,48 +196,123 @@ func TestRunFromAntigravityPreInvocationInjectsOnFirstCallOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// First invocation of the conversation: must forward SessionStart and
-	// inject context.
-	first := `{"invocationNum":0,"conversationId":"conv-inj-1","workspacePaths":["/home/u/agproj"]}`
+	first := `{"hookEventName":"SessionStart","conversationId":"conv-inj-1","cwd":"/home/u/agproj","workspacePaths":["/home/u/agproj"]}`
 	var out, errw bytes.Buffer
-	if err := RunFromAntigravity("PreInvocation", strings.NewReader(first), srv.URL, "", &out, &errw); err != nil {
+	if err := RunFromAntigravity("SessionStart", strings.NewReader(first), srv.URL, "", &out, &errw); err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "ephemeralMessage") {
+		t.Fatalf("must not emit deprecated ephemeralMessage: %s", out.String())
 	}
 	var result struct {
 		InjectSteps []struct {
-			EphemeralMessage string `json:"ephemeralMessage"`
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
 		} `json:"injectSteps"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatalf("stdout not valid injectSteps JSON: %v: %s", err, out.String())
 	}
-	if len(result.InjectSteps) != 1 || !strings.Contains(result.InjectSteps[0].EphemeralMessage, "Project memory") {
-		t.Fatalf("expected injected context, got: %+v", result)
+	if len(result.InjectSteps) != 1 || !strings.Contains(result.InjectSteps[0].SystemMessage.SystemMessage, "Project memory") {
+		t.Fatalf("expected injected context in systemMessage.systemMessage, got: %+v", result)
 	}
 	if atomic.LoadInt32(&hookCalls) != 1 || atomic.LoadInt32(&ctxCalls) != 1 {
 		t.Fatalf("expected exactly one hook call and one context call, got hook=%d ctx=%d", hookCalls, ctxCalls)
 	}
+}
 
-	// Later invocation, same conversation: must forward nothing and inject
-	// nothing.
-	later := `{"invocationNum":1,"conversationId":"conv-inj-1","workspacePaths":["/home/u/agproj"]}`
-	var out2, errw2 bytes.Buffer
-	if err := RunFromAntigravity("PreInvocation", strings.NewReader(later), srv.URL, "", &out2, &errw2); err != nil {
+// TestRunFromAntigravityPreInvocationCapturesPromptOncePerTurn verifies
+// PreInvocation captures lastUserInput as UserPromptSubmit on
+// invocationNum==0 and skips invocationNum>0 and empty lastUserInput.
+func TestRunFromAntigravityPreInvocationCapturesPromptOncePerTurn(t *testing.T) {
+	var hookCalls int32
+	var gotPrompt, gotEvent, gotPID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hookCalls, 1)
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			HookEventName string `json:"hook_event_name"`
+			Prompt        string `json:"prompt"`
+			PromptID      string `json:"prompt_id"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		gotEvent, gotPrompt, gotPID = env.HookEventName, env.Prompt, env.PromptID
+		_, _ = w.Write([]byte(`{"status":"stored"}`))
+	}))
+	defer srv.Close()
+
+	first := `{"invocationNum":0,"initialNumSteps":2,"lastUserInput":"Fix bug","conversationId":"conv-inj-1","workspacePaths":["/home/u/agproj"]}`
+	var out, errw bytes.Buffer
+	if err := RunFromAntigravity("PreInvocation", strings.NewReader(first), srv.URL, "", &out, &errw); err != nil {
 		t.Fatal(err)
 	}
-	if out2.Len() != 0 {
-		t.Fatalf("later invocation must print nothing, got: %s", out2.String())
+	if out.Len() != 0 {
+		t.Fatalf("PreInvocation capture must print nothing, got: %s", out.String())
 	}
-	if atomic.LoadInt32(&hookCalls) != 1 || atomic.LoadInt32(&ctxCalls) != 1 {
-		t.Fatalf("later invocation must make no additional HTTP calls, got hook=%d ctx=%d", hookCalls, ctxCalls)
+	if atomic.LoadInt32(&hookCalls) != 1 || gotEvent != "UserPromptSubmit" || gotPrompt != "Fix bug" || gotPID == "" {
+		t.Fatalf("unexpected PreInvocation capture: calls=%d event=%q prompt=%q pid=%q", hookCalls, gotEvent, gotPrompt, gotPID)
+	}
+
+	later := `{"invocationNum":1,"initialNumSteps":2,"lastUserInput":"Fix bug","conversationId":"conv-inj-1","workspacePaths":["/home/u/agproj"]}`
+	if err := RunFromAntigravity("PreInvocation", strings.NewReader(later), srv.URL, "", &out, &errw); err != nil {
+		t.Fatal(err)
+	}
+	empty := `{"invocationNum":0,"initialNumSteps":2,"lastUserInput":"","conversationId":"conv-inj-1","workspacePaths":["/home/u/agproj"]}`
+	if err := RunFromAntigravity("PreInvocation", strings.NewReader(empty), srv.URL, "", &out, &errw); err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt32(&hookCalls) != 1 {
+		t.Fatalf("later/empty PreInvocation must make no additional HTTP calls, got %d", hookCalls)
 	}
 }
 
-// TestRunFromAntigravityPreInvocationEmptyContextPrintsNothing mirrors
+// TestRunFromAntigravityHookEventNameFallback verifies RunFromAntigravity
+// reads hookEventName from stdin when --event is empty, and keeps --event
+// winning when provided.
+func TestRunFromAntigravityHookEventNameFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/agent/hooks":
+			_, _ = w.Write([]byte(`{"status":"stored"}`))
+		case "/v1/agent/context":
+			_, _ = w.Write([]byte(`{"namespace":"agent-p","context":"remember x","fact_ids":["1"]}`))
+		}
+	}))
+	defer srv.Close()
+
+	// SessionStart via hookEventName when --event is empty.
+	var out, errw bytes.Buffer
+	if err := RunFromAntigravity("", strings.NewReader(`{"hookEventName":"SessionStart","conversationId":"c1","cwd":"/p"}`), srv.URL, "", &out, &errw); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"systemMessage":{"systemMessage":"remember x"}`) {
+		t.Fatalf("SessionStart via hookEventName failed: %s", out.String())
+	}
+
+	// PostToolUse via hookEventName prints {}.
+	out.Reset()
+	if err := RunFromAntigravity("", strings.NewReader(`{"hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"run_command","args":{"CommandLine":"ls"}},"conversationId":"c1","cwd":"/p"}`), srv.URL, "", &out, &errw); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "{}\n" {
+		t.Fatalf("PostToolUse via hookEventName stdout = %q, want {}\\n", out.String())
+	}
+
+	// Stop via hookEventName prints {"decision":"allow"}.
+	out.Reset()
+	if err := RunFromAntigravity("", strings.NewReader(`{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"conversationId":"c1","cwd":"/p"}`), srv.URL, "", &out, &errw); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != `{"decision":"allow"}`+"\n" {
+		t.Fatalf("Stop via hookEventName stdout = %q", out.String())
+	}
+}
+
+// TestRunFromAntigravitySessionStartEmptyContextPrintsNothing mirrors
 // TestRunEmptyContextPrintsNothing: an empty context string from the
-// server must not produce an injectSteps envelope with an empty
-// ephemeralMessage.
-func TestRunFromAntigravityPreInvocationEmptyContextPrintsNothing(t *testing.T) {
+// server must not produce an injectSteps envelope.
+func TestRunFromAntigravitySessionStartEmptyContextPrintsNothing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/agent/hooks":
@@ -251,9 +323,9 @@ func TestRunFromAntigravityPreInvocationEmptyContextPrintsNothing(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	const stdinBody = `{"invocationNum":0,"conversationId":"conv-empty","workspacePaths":["/empty"]}`
+	const stdinBody = `{"conversationId":"conv-empty","workspacePaths":["/empty"]}`
 	var out, errw bytes.Buffer
-	if err := RunFromAntigravity("PreInvocation", strings.NewReader(stdinBody), srv.URL, "", &out, &errw); err != nil {
+	if err := RunFromAntigravity("SessionStart", strings.NewReader(stdinBody), srv.URL, "", &out, &errw); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 {

@@ -23,10 +23,11 @@
       <button id="loginSubmit" type="submit" disabled class="cursor-pointer rounded bg-brand px-3 py-2 text-sm font-semibold text-bg hover:opacity-90 disabled:cursor-wait disabled:opacity-60">Checking server…</button>
       <div id="loginOpen" class="hidden flex-col gap-2 border-t border-line pt-3 text-sm text-dim">
         <p>This server has no API keys yet, so it accepts requests without one. Anyone who can reach it has full access.</p>
-        <button id="loginContinue" type="button" class="btn self-start">Continue without a key</button>
+        <button id="loginContinue" type="button" class="btn primary">Continue without a key</button>
       </div>
     </div>
-    <p id="loginHint" class="mt-3 text-xs text-dim">Create a key on the server with <code class="font-mono text-ink">punk apikey create -name &lt;you&gt;</code>. The key is kept in this browser only.</p>
+    <p id="loginHint" class="mt-3 text-xs text-dim">Create an API key on the server. Signing in saves it in this browser until you sign out.</p>
+    <div class="command"><code id="keyCmd">punk apikey create --name operator</code><button class="btn" type="button" data-copy="keyCmd">Copy</button></div>
   </form>
 </section>
 <div id="app" class="hidden h-screen flex-col overflow-hidden">
@@ -43,13 +44,15 @@
       <select id="nsSelect" class="field w-full max-w-xs font-mono lg:hidden" aria-label="Namespace"></select>
     </div>
     <span id="pulse" class="hidden w-32 shrink-0 items-center justify-end gap-1.5 whitespace-nowrap font-mono text-xs tabular-nums text-dim sm:inline-flex" title="last refresh"><span id="pulseDot" class="dot bg-dim"></span><span id="pulseText">connecting</span></span>
+    <a class="btn shrink-0" href="/">Brain</a>
     <button id="signOut" type="button" class="btn shrink-0">Sign out</button>
   </header>
 
   <div id="body" class="relative flex min-h-0 flex-1">
     <div id="railScrim" class="fixed inset-0 z-20 hidden bg-black/50 lg:hidden"></div>
     <aside id="rail" class="fixed inset-y-0 left-0 z-30 flex w-72 -translate-x-full flex-col gap-3 overflow-y-auto border-r border-line bg-surface p-3 transition-transform duration-200 ease-out lg:static lg:z-auto lg:w-64 lg:translate-x-0 lg:border-r lg:transition-none">
-      <input id="nsFilter" type="text" placeholder="filter namespaces" class="field w-full">
+      <button id="railClose" type="button" class="btn self-end lg:hidden">Close</button>
+      <input id="nsFilter" type="text" aria-label="Filter namespaces" placeholder="filter namespaces" class="field w-full">
       <label class="flex items-center gap-2 text-sm text-dim">
         <input id="nsHideIdle" type="checkbox" checked class="accent-brand">
         hide idle (no activity in 7 days)
@@ -66,6 +69,7 @@
         <button data-view="agents" class="tab-btn">Agents</button>
         <button data-view="runtime" class="tab-btn">Runtime <span id="runtimeBadge" class="ml-1 hidden rounded bg-wait px-1.5 font-mono text-xs text-bg"></span></button>
       </nav>
+      <p id="consoleNotice" class="hidden px-4 py-2 text-sm text-wait" role="status"></p>
       <div id="view" class="flex min-h-0 flex-1 flex-col overflow-y-auto p-3 md:p-4"></div>
     </main>
   </div>
@@ -79,6 +83,11 @@
     <button data-view="runtime" class="bottom-btn"><span class="bottom-icon" aria-hidden="true">&#9881;</span><span>Runtime</span></button>
   </nav>
 </div>
+<dialog id="inspect" class="task-modal" aria-labelledby="inspectTitle">
+  <header class="flex items-start justify-between gap-3"><h2 id="inspectTitle" class="break-all text-lg font-semibold"></h2>
+    <button type="button" class="btn" data-inspect-close>Close</button></header>
+  <div id="inspectBody" class="mt-3 break-words text-sm"></div>
+</dialog>
 <script src="/ui/console.js"></script>
 </body>
 </html>

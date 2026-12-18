@@ -46,6 +46,7 @@ func brainTestServer(t *testing.T) (*Server, *memory.Store, *region.Store) {
 	reg := region.New(db, nil)
 	s := New(testLogger(), Deps{Memory: mem, Region: reg})
 	s.version = "vtest"
+	t.Cleanup(s.Close)
 	return s, mem, reg
 }
 
@@ -228,3 +229,122 @@ func (s *streamRecorder) Write(p []byte) (int, error) {
 }
 
 func (s *streamRecorder) Flush() { s.ResponseRecorder.Flush() }
+
+func TestBrainSnapshotUsesCacheAndGroupedCounts(t *testing.T) {
+	s, mem, _ := brainTestServer(t)
+	ctx := context.Background()
+	clk := time.Now().UTC()
+	var clockMu sync.Mutex
+	s.clock = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clk
+	}
+
+	if _, err := mem.Write(ctx, memory.WriteInput{Namespace: "alpha", Key: "/observations/o1", Body: "obs"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.RememberModel(ctx, "alpha", "m1", "model", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Write(ctx, memory.WriteInput{Namespace: "beta", Key: "/notes/1", Body: "live"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := do(t, s, http.MethodGet, "/v1/brain/snapshot", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first snapshot = %d: %s", rec.Code, rec.Body.String())
+	}
+	var snap1 brainSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap1); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap1.Namespaces) != 2 {
+		t.Fatalf("snap1 namespaces = %d, want 2", len(snap1.Namespaces))
+	}
+	var alpha *brainNamespace
+	for i := range snap1.Namespaces {
+		if snap1.Namespaces[i].Name == "alpha" {
+			alpha = &snap1.Namespaces[i]
+		}
+	}
+	if alpha == nil || alpha.Facts != 2 || alpha.Observations != 1 || alpha.Models != 1 {
+		t.Fatalf("alpha = %+v, want facts=2 observations=1 models=1", alpha)
+	}
+
+	// Write a third namespace; within overviewTTL, cached snapshot is returned.
+	if _, err := mem.Write(ctx, memory.WriteInput{Namespace: "gamma", Key: "/notes/2", Body: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := do(t, s, http.MethodGet, "/v1/brain/snapshot", "")
+	var snap2 brainSnapshot
+	_ = json.Unmarshal(rec2.Body.Bytes(), &snap2)
+	if len(snap2.Namespaces) != 2 {
+		t.Fatalf("expected cached snapshot (2 namespaces) within TTL, got %d", len(snap2.Namespaces))
+	}
+
+	// Advance clock past TTL; background refresh updates snapshot to include gamma.
+	clockMu.Lock()
+	clk = clk.Add(overviewTTL + time.Second)
+	clockMu.Unlock()
+	_ = do(t, s, http.MethodGet, "/v1/brain/snapshot", "")
+	s.brainSnap.settle()
+	rec3 := do(t, s, http.MethodGet, "/v1/brain/snapshot", "")
+	var snap3 brainSnapshot
+	_ = json.Unmarshal(rec3.Body.Bytes(), &snap3)
+	if len(snap3.Namespaces) != 3 {
+		t.Fatalf("expected refreshed snapshot (3 namespaces) after TTL, got %d", len(snap3.Namespaces))
+	}
+}
+
+func TestBrainEventsStreamConcurrencyCap(t *testing.T) {
+	s, _, _ := brainTestServer(t)
+	s.bus = bus.New()
+	s.streams = newConcurrencyLimiter(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/v1/brain/events", nil).WithContext(ctx)
+	pr, pw := io.Pipe()
+	rec := &streamRecorder{ResponseRecorder: httptest.NewRecorder(), w: pw}
+	done := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(rec, req)
+		_ = pw.Close()
+		close(done)
+	}()
+
+	// Wait for first frame so first stream is definitely holding its slot.
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "event: ") {
+		t.Fatalf("first stream failed to start: line=%q err=%v", line, err)
+	}
+
+	// Second concurrent stream must be rejected with 429.
+	over := do(t, s, http.MethodGet, "/v1/brain/events", "")
+	if over.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-cap /v1/brain/events = %d, want 429: %s", over.Code, over.Body.String())
+	}
+
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	// After slot release, a new stream can start (verified via cancel right after hello).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/brain/events", nil).WithContext(ctx2)
+	pr2, pw2 := io.Pipe()
+	rec2 := &streamRecorder{ResponseRecorder: httptest.NewRecorder(), w: pw2}
+	done2 := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(rec2, req2)
+		_ = pw2.Close()
+		close(done2)
+	}()
+	line2, err2 := bufio.NewReader(pr2).ReadString('\n')
+	if err2 != nil || !strings.HasPrefix(line2, "event: ") {
+		t.Fatalf("post-release /v1/brain/events failed: line=%q err=%v", line2, err2)
+	}
+	cancel2()
+	_ = pr2.Close()
+	<-done2
+}

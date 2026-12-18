@@ -170,3 +170,49 @@ func TestToolCallParsing(t *testing.T) {
 		t.Fatalf("tool calls = %+v", res.ToolCalls)
 	}
 }
+
+func TestChatPreservesResponseOnRecordFailureAndCanceledCtx(t *testing.T) {
+	// 1. Recording failure after a successful LLM call must preserve res.
+	db := testDB(t)
+	if _, err := db.ExecContext(context.Background(), `DROP TABLE llm_calls`); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeOpenAI(t, 200, okCompletion)
+	t.Setenv("TEST_LLM_KEY", "sk-test")
+	m := NewManager(true, map[string]Profile{
+		"default": {BaseURL: srv.URL, APIKeyEnv: "TEST_LLM_KEY", Model: "test-model"},
+	}, db, nil)
+	c, err := m.Client("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Chat(context.Background(), []Turn{{Role: "user", Content: "u"}}, nil)
+	if err != nil {
+		t.Fatalf("Chat failed on DB record error: %v", err)
+	}
+	if res == nil || res.Content != "hello from fake" {
+		t.Fatalf("paid response discarded: %+v", res)
+	}
+
+	// 2. Canceled context must still write the llm_calls ledger row via WithoutCancel.
+	db2 := testDB(t)
+	m2 := NewManager(true, map[string]Profile{
+		"default": {BaseURL: srv.URL, APIKeyEnv: "TEST_LLM_KEY", Model: "test-model"},
+	}, db2, nil)
+	c2, err := m2.Client("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c2.Chat(canceledCtx, []Turn{{Role: "user", Content: "u"}}, nil); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+	var count int
+	if err := db2.QueryRowContext(context.Background(), `SELECT count(*) FROM llm_calls`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("llm_calls count = %d, want 1 even when caller ctx was canceled", count)
+	}
+}

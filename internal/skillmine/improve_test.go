@@ -490,3 +490,25 @@ func TestActivationRequiresOutcomeCheck(t *testing.T) {
 		t.Fatalf("tampered identity apply: err = %v, want ErrOutcomeCheckFailed", err)
 	}
 }
+
+func TestDefaultOutcomeCheckerCountsResolvedCitations(t *testing.T) {
+	v, err := (DefaultOutcomeChecker{}).CheckOutcome(context.Background(), OutcomeInput{
+		Runs: []OutcomeCitation{
+			{RunID: "t1", Run: &memory.SkillRunRecord{SkillName: "s", SkillVersion: "0.1.0"}},
+			{RunID: "t2", Run: nil},
+		},
+		BaseIdentity:    "id1",
+		CurrentIdentity: "id1",
+		BaseBody:        "old",
+		ProposedBody:    "new",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.CitationsResolve == nil || *v.CitationsResolve {
+		t.Fatalf("expected CitationsResolve=false, got %v", v.CitationsResolve)
+	}
+	if !strings.HasPrefix(v.Justification, "1/2 citations resolved,") {
+		t.Fatalf("Justification = %q, want prefix %q", v.Justification, "1/2 citations resolved,")
+	}
+}

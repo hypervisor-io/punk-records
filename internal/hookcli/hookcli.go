@@ -529,52 +529,23 @@ func isCursorBeforeSubmitPrompt(raw []byte) bool {
 
 // RunFromAntigravity is punk hook's Antigravity-specific entry point,
 // called directly by cmdHook rather than through RunFrom/Normalize's
-// generic registry dispatch, for two reasons documented at length on
-// translateAntigravity (normalize.go) and the translators map's own doc
-// comment there:
+// generic registry dispatch: Antigravity's stdout contract is per-event
+// and structurally different from every other agent this package supports
+// (Stop emits {"decision":"allow"}, PostToolUse emits {}, and SessionStart
+// context injection emits {"injectSteps":[{"systemMessage":{"systemMessage":...}}]}).
 //
-//  1. None of Antigravity CLI's documented hook payloads carry a field
-//     identifying which event fired (antigravity.google/docs/hooks,
-//     fetched directly and checked exhaustively). Punk's own hooks.json
-//     entries (see ConnectAntigravity, connect_antigravity.go) work around
-//     that by invoking a SEPARATE "punk hook --from antigravity --event
-//     <Name>" command per wired event, so event is always known to the
-//     CALLER (cmdHook, from its own --event flag) rather than recoverable
-//     from raw stdin the way Cursor's hook_event_name field lets RunFrom's
-//     shared dispatch work.
-//  2. Antigravity's stdout contract is per-event and structurally
-//     different from every other agent this package supports: Stop
-//     requires an explicit non-"continue" decision to avoid forcing the
-//     agent's execution loop to re-enter, and PreInvocation's context
-//     injection uses an entirely different envelope shape
-//     ({"injectSteps":[{"ephemeralMessage":...}]}) than Claude Code's
-//     hookSpecificOutput/additionalContext or Cursor's {"continue":true}.
-//     A self-contained function keeps this end-to-end readable and leaves
-//     RunFrom, Normalize, and every existing --from cursor/claude/""
-//     behavior byte-for-byte untouched - per .claude/rules/api.md's "byte-
-//     exact passthrough protection for existing modes" rule, no existing
-//     call site or test in this package changes at all.
+// event comes from cmdHook's --event flag when supplied; when event is
+// empty, RunFromAntigravity reads hookEventName from the stdin JSON
+// payload (Antigravity CLI v1.6.0+ Common Input Fields), keeping --event
+// winning when both are present so older hooks.json entries keep working.
+// Wired events are "SessionStart", "PreInvocation", "PostToolUse", and
+// "Stop" (PascalCase, matching Antigravity's hooks.json event keys). Any
+// other value (including empty, "PreToolUse", or "PostInvocation") is a
+// no-op.
 //
-// event must be exactly one of the three events ConnectAntigravity wires
-// ("PostToolUse", "PreInvocation", "Stop" - PascalCase, matching
-// Antigravity's own hooks.json event keys byte-for-byte, since cmdHook's
-// --event flag value is threaded straight from the hooks.json command
-// string ConnectAntigravity wrote). Any other value (including empty,
-// "PreToolUse", or "PostInvocation" - see connect_antigravity.go's doc
-// comments for why those two are never wired) makes every branch below a
-// no-op except printAntigravityStopReply and printAntigravityPostToolUseReply,
-// which themselves only ever fire for event=="Stop" and event=="PostToolUse"
-// respectively.
-//
-// Every failure mode here is fail-open exactly like RunFrom:
-// RunFromAntigravity always returns nil, and a dead memory server, a
-// malformed payload, or an unreachable API must never surface as an error
-// and must never leave Antigravity's execution loop hanging on a Stop hook
-// waiting for a decision that never arrives - printAntigravityStopReply and
-// printAntigravityPostToolUseReply are both called on every return path,
-// independent of how far translation or forwarding got. PreInvocation has
-// no such unconditional reply: its injectSteps output is optional, so it
-// stays silent on any failure.
+// Every failure mode here is fail-open: RunFromAntigravity always returns
+// nil, and printAntigravityStopReply and printAntigravityPostToolUseReply
+// are called on every return path so Stop and PostToolUse never hang.
 func RunFromAntigravity(event string, stdin io.Reader, baseURL, apiKey string, out, errw io.Writer) error {
 	baseURL = strings.TrimRight(baseURL, "/")
 	raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes))
@@ -585,6 +556,15 @@ func RunFromAntigravity(event string, stdin io.Reader, baseURL, apiKey string, o
 		return nil
 	}
 
+	if event == "" {
+		var probe struct {
+			HookEventName string `json:"hookEventName"`
+		}
+		if json.Unmarshal(raw, &probe) == nil {
+			event = probe.HookEventName
+		}
+	}
+
 	translated, ok, err := translateAntigravity(event, raw)
 	if err != nil {
 		fmt.Fprintln(errw, "punk hook: normalize:", err)
@@ -593,11 +573,6 @@ func RunFromAntigravity(event string, stdin io.Reader, baseURL, apiKey string, o
 		return nil
 	}
 	if !ok {
-		// Either an event this translator doesn't map (PreToolUse,
-		// PostInvocation, an empty/unrecognized --event) or a
-		// PreInvocation whose invocationNum != 0 (translateAntigravity's
-		// own session-start/first-invocation gate) - either way, nothing
-		// to forward or inject.
 		printAntigravityStopReply(event, out)
 		printAntigravityPostToolUseReply(event, out)
 		return nil
@@ -608,22 +583,9 @@ func RunFromAntigravity(event string, stdin io.Reader, baseURL, apiKey string, o
 	case "Stop":
 		printAntigravityStopReply(event, out)
 
-	case "PreInvocation":
-		// Only reached when ok==true, i.e. translateAntigravity's own
-		// invocationNum==0 gate already passed: this IS the conversation's
-		// first model invocation, so injection fires exactly once per
-		// conversation with no in-process state needed (unlike pi/
-		// OpenCode's long-lived plugin hosts, punk hook is a fresh
-		// subprocess per invocation with nothing to remember between
-		// calls - invocationNum arriving fresh from Antigravity itself on
-		// every call is what makes a stateless gate possible here).
+	case "SessionStart":
 		var env hookPayload
 		if err := json.Unmarshal(translated, &env); err != nil {
-			// Unreachable in practice: translateAntigravity just produced
-			// these exact bytes via its own json.Marshal a few lines
-			// above. Guarded anyway rather than assumed, matching this
-			// package's existing discipline of never trusting a decode to
-			// succeed silently (see fetchContext's own decode error path).
 			fmt.Fprintln(errw, "punk hook: decode translated antigravity envelope:", err)
 			return nil
 		}
@@ -632,8 +594,8 @@ func RunFromAntigravity(event string, stdin io.Reader, baseURL, apiKey string, o
 			return nil
 		}
 		outJSON, err := json.Marshal(map[string]any{
-			"injectSteps": []map[string]string{
-				{"ephemeralMessage": ctxBody},
+			"injectSteps": []map[string]any{
+				{"systemMessage": map[string]string{"systemMessage": ctxBody}},
 			},
 		})
 		if err != nil {

@@ -445,7 +445,7 @@ func TestConnectCursorQuotesPunkPathWithSpaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `\"` + punkPath + `\" hook --from cursor --url http://localhost:9090`
+	want := `'` + punkPath + `' hook --from cursor --url http://localhost:9090`
 	if !strings.Contains(string(raw), want) {
 		t.Fatalf("expected quoted punk path in command, got: %s", raw)
 	}
@@ -744,5 +744,33 @@ func TestConnectCursorMessagingPreservesUserEntriesAndNS(t *testing.T) {
 	}
 	if hooks["workspaceOpen"].([]any)[0].(map[string]any)["command"] != "./hooks/plugins.sh" {
 		t.Fatal("unmanaged event touched")
+	}
+}
+
+func TestConnectCursorShellQuotingIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hooks.json")
+	punkPath := "/opt/it's $(id);x/punk"
+	serverURL := "http://x:9090/a'b;id;$(id)"
+	ns := "ns ' $(id);x"
+
+	changed, err := ConnectCursorMessaging(path, punkPath, serverURL, ns)
+	if err != nil || !changed {
+		t.Fatalf("first: changed=%v err=%v", changed, err)
+	}
+	changed, err = ConnectCursorMessaging(path, punkPath, serverURL, ns)
+	if err != nil || changed {
+		t.Fatalf("reconnect: changed=%v err=%v", changed, err)
+	}
+	hooks := readCursorHooks(t, path)["hooks"].(map[string]any)
+	ss := hooks["sessionStart"].([]any)
+	if len(ss) != 2 {
+		t.Fatalf("expected 2 entries on sessionStart, got %d: %v", len(ss), ss)
+	}
+	for _, e := range ss {
+		cmd := e.(map[string]any)["command"].(string)
+		if !strings.Contains(cmd, ShellQuote(punkPath)) || !strings.Contains(cmd, ShellQuote(serverURL)) || !strings.Contains(cmd, ShellQuote(ns)) {
+			t.Fatalf("unquoted command: %q", cmd)
+		}
 	}
 }

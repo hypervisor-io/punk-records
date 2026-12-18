@@ -164,3 +164,48 @@ func TestWriteDocumentOversizeParagraphYieldsMultipleChunks(t *testing.T) {
 		t.Fatalf("re-ingest: w=%d u=%d err=%v, want 0/2", w, u, err)
 	}
 }
+
+func TestWriteDocumentPerNamespaceDefense(t *testing.T) {
+	ctx := t.Context()
+	doc := "clean paragraph\n\ntoken ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+	// Case 1: global "off", per-ns "redact" and "block".
+	s1 := newTestStore(t)
+	s1.SetDefense("off")
+	s1.SetDefensePolicy("ns-redact", "redact")
+	s1.SetDefensePolicy("ns-block", "block")
+
+	w, _, _, b, err := s1.WriteDocument(ctx, "ns-redact", "/docs/d", doc, "test")
+	if err != nil || w != 2 || b != 0 {
+		t.Fatalf("global off / ns redact = %d/%d err=%v", w, b, err)
+	}
+	facts, err := s1.Recall(ctx, "ns-redact", "/docs/d/chunk-", 10)
+	if err != nil || len(facts) != 2 || !strings.Contains(facts[1].Body, "[REDACTED:github_token]") {
+		t.Fatalf("ns-redact chunks = %+v err=%v", facts, err)
+	}
+
+	w, _, _, b, err = s1.WriteDocument(ctx, "ns-block", "/docs/d", doc, "test")
+	if err != nil || w != 1 || b != 1 {
+		t.Fatalf("global off / ns block = %d/%d err=%v", w, b, err)
+	}
+
+	// Case 2: global "redact", per-ns "block" and "off".
+	s2 := newTestStore(t)
+	s2.SetDefense("redact")
+	s2.SetDefensePolicy("ns-block", "block")
+	s2.SetDefensePolicy("ns-off", "off")
+
+	w, _, _, b, err = s2.WriteDocument(ctx, "ns-block", "/docs/d", doc, "test")
+	if err != nil || w != 1 || b != 1 {
+		t.Fatalf("global redact / ns block = %d/%d err=%v", w, b, err)
+	}
+
+	w, _, _, b, err = s2.WriteDocument(ctx, "ns-off", "/docs/d", doc, "test")
+	if err != nil || w != 2 || b != 0 {
+		t.Fatalf("global redact / ns off = %d/%d err=%v", w, b, err)
+	}
+	facts, err = s2.Recall(ctx, "ns-off", "/docs/d/chunk-", 10)
+	if err != nil || len(facts) != 2 || strings.Contains(facts[1].Body, "REDACTED") {
+		t.Fatalf("ns-off should not be scrubbed: %+v err=%v", facts, err)
+	}
+}

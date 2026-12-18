@@ -74,7 +74,7 @@ func TestCmdIngestDryRunWritesNothing(t *testing.T) {
 	for _, want := range []string{
 		"6 chunks, 6 would change, 0 unchanged, 0 removed, 0 blocked",
 		"write-time embedding: none - no embedder is wired on this store",
-		"the configured server makes over the stored bodies",
+		"the configured server makes over the chunk keys and stored bodies",
 		"embed_link v1 " + embedlocal.DefaultModel + ": 6 run(s), 6 model call(s)",
 		"entities v1 gpt-5-mini: 6 run(s), 1 model call(s)",
 		"exact body bytes",
@@ -85,19 +85,17 @@ func TestCmdIngestDryRunWritesNothing(t *testing.T) {
 		"not counted:",
 		"bytes/4",
 		"deferred processor work",
-		"facts[self].Body",
+		"embedText(key, body)",
 		"a real ingest by this writer makes no model call at all",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("dry-run output =\n%s\nwant it to contain %q", out, want)
 		}
 	}
-	// the deferred stage is sized over the bodies the processor really
-	// sends, so its exact byte count equals the entity stage's and the
-	// body total, and is strictly smaller than the keyed total
+	// Enrichment embeds the key and body. Entity extraction uses the body alone.
 	bodyBytes, keyedBytes := totalByteCounts(t, out)
-	if got := stageInputBytes(t, out, "embed_link"); got != bodyBytes {
-		t.Fatalf("embed_link line reports %d exact input bytes, want the %d body bytes the processor sends", got, bodyBytes)
+	if got := stageInputBytes(t, out, "embed_link"); got != keyedBytes {
+		t.Fatalf("embed_link line reports %d exact input bytes, want the %d keyed bytes the processor sends", got, keyedBytes)
 	}
 	if got := stageInputBytes(t, out, "entities"); got != bodyBytes {
 		t.Fatalf("entities line reports %d exact input bytes, want the %d body bytes", got, bodyBytes)

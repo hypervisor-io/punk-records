@@ -189,3 +189,47 @@ func TestLiveFactsPageSkipsSessionsAndPages(t *testing.T) {
 		t.Fatalf("prefix counts = %+v live %d %v", counts, live, err)
 	}
 }
+
+func TestRestoreArchiveDeletesDuplicateLinksAndArchiveNameChecksMessages(t *testing.T) {
+	s, db, _ := newTest(t)
+	ctx := context.Background()
+	consolidationFixture(t, s, "proj")
+	now := time.Date(2026, 10, 28, 9, 0, 0, 0, time.UTC)
+	plan, err := s.PlanConsolidation(ctx, "proj", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := s.ArchiveNamespace(ctx, "proj", plan.Archive, plan.KeepKeys)
+	if err != nil || moved == 0 {
+		t.Fatalf("archive = %d %v", moved, err)
+	}
+	if err := s.RecordConsolidation(ctx, "proj", ConsolidationStatus{At: now, By: "me", Archive: plan.Archive, MovedFacts: moved}); err != nil {
+		t.Fatal(err)
+	}
+	// Re-create the exact same link in live proj before restoring.
+	if err := s.AddLink(ctx, "proj", "/decisions/db", "/tasks/A", "relates_to"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RestoreArchive(ctx, plan.Archive, "me"); err != nil {
+		t.Fatal(err)
+	}
+	var leftoverLinks int
+	if err := db.QueryRowContext(ctx, db.Rebind(`SELECT count(*) FROM memory_links WHERE namespace = $1`), plan.Archive).Scan(&leftoverLinks); err != nil || leftoverLinks != 0 {
+		t.Fatalf("duplicate archive links left behind = %d %v, want 0", leftoverLinks, err)
+	}
+
+	// ArchiveName must skip a candidate name that holds rows in agent_messages even without memory rows.
+	msgArchive := "msgs-archive-20261028"
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO agent_messages (id, namespace, sender, recipient, body, created_at)
+		VALUES ('m1', $1, 'a', 'b', 'archived mail', '2026-10-28T00:00:00.000000000Z')`), msgArchive); err != nil {
+		t.Fatal(err)
+	}
+	gotName, err := s.ArchiveName(ctx, "msgs", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "msgs-archive-20261028-2" {
+		t.Fatalf("ArchiveName = %q, want msgs-archive-20261028-2", gotName)
+	}
+}

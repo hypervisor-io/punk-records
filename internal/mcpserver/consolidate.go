@@ -292,6 +292,9 @@ func consolidateApply(ctx context.Context, d Deps, ns, by string, in consolidate
 	if err != nil {
 		return out, err
 	}
+	if err := authorizeNS(ctx, plan.Archive, authz.OpWrite); err != nil {
+		return out, err
+	}
 	// The summary is written first: it sits under /consolidated/, which
 	// always stays live, so a failure after this point leaves it beside
 	// the unmoved facts rather than losing it. The namespace only reads
@@ -321,8 +324,15 @@ func consolidateApply(ctx context.Context, d Deps, ns, by string, in consolidate
 	}); err != nil {
 		return out, fmt.Errorf("archived to %s, but recording the status failed: %w", plan.Archive, err)
 	}
+	keptKeys, openTasks := []string{}, []string{}
+	if err := authorizeNS(ctx, ns, authz.OpRead); err == nil {
+		keptKeys = keep
+		openTasks = plan.OpenTasks
+	} else {
+		out.Note = "kept_keys and open_tasks omitted: " + err.Error()
+	}
 	out.Result = &consolidateResult{Archive: plan.Archive, MovedFacts: moved, MovedMessages: movedMsgs,
-		KeptKeys: keep, OpenTasks: plan.OpenTasks, Restore: "punk archive-restore -archive " + plan.Archive}
+		KeptKeys: keptKeys, OpenTasks: openTasks, Restore: "punk archive-restore -archive " + plan.Archive}
 	return out, nil
 }
 

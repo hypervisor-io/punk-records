@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
@@ -243,14 +244,16 @@ func (r *recordingClient) Chat(ctx context.Context, turns []Turn, tools []Tool) 
 		if r.m.Prices != nil {
 			cost, _ = r.m.Prices.Rate(r.model, res.PromptTokens, res.CompletionTokens)
 		}
-		_, dbErr := r.m.db.ExecContext(ctx, r.m.db.Rebind(`
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_, dbErr := r.m.db.ExecContext(dbCtx, r.m.db.Rebind(`
 			INSERT INTO llm_calls (task_id, profile, model, prompt_tokens, completion_tokens, latency_ms, error, created_at, cost_microusd, agent_name)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`),
 			taskIDFrom(ctx), r.profile, r.model,
 			res.PromptTokens, res.CompletionTokens, latency, callErr,
 			store.TimeToDB(r.m.now()), cost, agentFrom(ctx))
+		cancel()
 		if dbErr != nil {
-			return nil, fmt.Errorf("llm: record call: %w", dbErr)
+			slog.Warn("llm: record call failed", "profile", r.profile, "model", r.model, "err", dbErr)
 		}
 	}
 	if err != nil {

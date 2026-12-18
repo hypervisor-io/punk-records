@@ -124,16 +124,62 @@ use the saved credential. Export the same intended credential as `PUNK_API_KEY`
 in the agent process, even if its MCP entry refers to a different variable.
 An exported value reaches newly launched processes, not already-running ones.
 
+## Client diagnostics
+
+Use `punk connect verify [--url URL] [--messaging]` to check the MCP server
+before installing a client. It reads the tool list and calls `whoami` with
+and without workspace roots. Supply `--ns` and `--hook-ns` to compare
+namespace pins. This standalone probe reads no installed client configuration.
+
+`punk connect CLIENT --verify` runs after writing the integration. A failed
+probe leaves the files in place. For MCP clients it checks the requested
+settings. Codex also inspects installed configuration layers. Pi checks HTTP
+namespace lookup. With `--messaging` or `--wake`, the MCP server must advertise
+`send_message`, `read_messages`, `ack_messages` and `await_messages`. Enable
+`messaging.enabled` or `PUNK_MESSAGING=1` on the server and restart it if any
+are missing. Namespace differences are warnings. Compare the result with
+`whoami` in the running client and use an explicit namespace where needed.
+
+`punk doctor CLIENT [--project | --config PATH] [--url URL] [--messaging]`
+is read-only. It checks client files, CLI credential resolution, server
+health and the last available delivery diagnostic. It reports each check
+as PASS, WARN or FAIL and exits nonzero on FAIL. Use `--messaging` to require
+local opt-in where the check can see it. MCP delivery tools are checked when
+the client is configured for messaging. Run the command in the same environment
+as the client. A separate process may have different environment variables.
+
+| Client | Static checks and scope |
+| --- | --- |
+| Claude Code, Cursor, Copilot, Antigravity | Managed capture and inbox entries in the hooks file. Use `--config` for a custom hooks file. |
+| Cline | Native hook scripts and Unix execution bits. Use `--config` for the hooks directory. Its MCP settings are global even for project hooks. |
+| OpenCode | Managed plugin, messaging default and MCP entry. Use `--project` for `.opencode/plugins`, or `--config` for a custom global JSON or JSONC file beside the plugins directory. |
+| OpenClaw | Plugin marker and required permissions. Use `--config` for `config.json`. Messaging depends on the runtime environment. |
+| Pi | Extension marker and HTTP namespace lookup. Use `--config` for the extension file. Chat delivery depends on the running extension. |
+| Hermes | Shell hooks and their allowlist. Use `--config` for `config.yaml`. The Desktop plugin is outside this check. |
+| Codex | Hook registrations, hooks feature flag and shared app-server socket. Use `--config` for `hooks.json`. Trust prompts require interactive confirmation. |
+
+The JSON MCP checks compare the configured endpoint to the CLI's resolved
+server. A separate MCP file is skipped for a custom hooks path. An absent
+MCP entry is a warning because `--no-mcp` is supported. Doctor never executes
+client files or uses an endpoint or token copied from them. It cannot
+confirm that a running host loaded a plugin or received a message. For that,
+[check a live session](agent-messaging.md#opencode-quickstart-enable-bind-verify).
+
 ## Operational commands
+
+See [Transfer and verify memory](transfer.md) for migration checks, legacy
+format limitations and SQLite recovery.
 
 ```sh
 punk migrate up|down|status      # schema lifecycle
 punk validate ./specs            # CI-friendly spec check (exit 1 on errors)
 punk apikey create --name ci     # prints token once; store it
 punk apikey revoke --name ci
-punk backup --out snap.db        # sqlite VACUUM INTO snapshot
+punk backup --out snap.db        # create and check a SQLite snapshot
+punk verify --backup snap.db     # recheck a standalone snapshot
 punk export --ns repo-main > m.jsonl  # region memory, derived data
-punk import --ns repo-main < m.jsonl  # idempotent restore
+punk import --ns repo-main < m.jsonl  # append revisions and links
+punk verify --ns repo-main < m.jsonl  # compare with the original v2 export
 punk ingest --ns repo-main --prefix /docs/rb runbook.md  # document with source provenance; repeat runs rewrite only changed chunks
 punk region branch --ns repo-main --dir /tmp/exp --branch exp-1
 punk replay --task <id> --k 3    # golden-ledger eval, pass^k
@@ -205,14 +251,15 @@ bridge - or, on the caller side, on its first message-tool call
 always safe.
 
 Client delivery is a separate opt-in. `punk connect <subprocess-client>
---messaging` installs the inbox command. Pi/OpenCode/OpenClaw instead use
-ordinary connect and exact `PUNK_MESSAGING=1` in the running client process.
-No `--messaging` connect flag is claimed for those extensions. Server env
-does not automatically propagate to a remote client's hooks.
+--messaging` installs the inbox command. `punk connect opencode --messaging`
+sets the plugin default, `--messaging=false` clears it and omission preserves
+it. The OpenCode process can override that default with `PUNK_MESSAGING`.
+Pi and OpenClaw need `PUNK_MESSAGING=1` in the running client process.
+Server environment settings do not propagate to remote clients.
 
 | Client environment / flag | Default | Meaning |
 |---|---|---|
-| `PUNK_MESSAGING` / subprocess hook `--messaging` | off | hook delivery opt-in; env 0 overrides flag; extensions require exact 1 |
+| `PUNK_MESSAGING` / subprocess hook `--messaging` | off | Hook delivery opt-in. Environment 0 overrides the flag. Pi and OpenClaw require 1. OpenCode uses its plugin default when unset or empty. |
 | `PUNK_NAMESPACE` / hook `--ns` | derive from payload cwd | explicit routing namespace, independent of MCP default |
 | `PUNK_MESSAGING_FROM` | empty | comma-separated allowed senders, exact match by default (a trailing `*` opts into prefix matching); held messages stay unread |
 | `PUNK_MESSAGING_SCAN_LIMIT` | 200, clamp 50-1000 | subprocess unread scan bound; leases denied pages during the scan, then releases them to avoid first-page starvation |
@@ -292,10 +339,9 @@ below micro-USD is labeled `priced_rounded_zero`, never "free". The
 forecast excludes retries, control prompts and work outside the
 disclosed stages - it is a preview, not an invoice. Note the ordinary
 CLI writer has no embedder wired, so it performs zero synchronous
-write-time embedding calls; normal writes still emit durable outbox
-rows, and the configured background `embed_link` stage (a separate
-processor) is forecast with body-only input, while the wired library
-writer embeds the keyed input at write time.
+write-time embedding calls. Normal writes enqueue background work. Both
+the deferred `embed_link` estimate and the library writer's embedding
+estimate include the key and body. Entity extraction uses the body alone.
 
 ## Retrieval strategies
 

@@ -532,3 +532,24 @@ func TestConnectHermesWithoutMessagingHasNoInboxEntries(t *testing.T) {
 		t.Fatalf("non-messaging connect wrote an inbox entry: %s", raw)
 	}
 }
+
+func TestConnectHermesShellQuotingIdempotent(t *testing.T) {
+	path := writeHermesFile(t, "hooks: {}\n")
+	punkPath := "/opt/it's $(id);x/punk"
+	serverURL := "http://x:9090/a'b;id;$(id)"
+
+	changed, err := ConnectHermesMessaging(path, punkPath, serverURL)
+	if err != nil || !changed {
+		t.Fatalf("first: changed=%v err=%v", changed, err)
+	}
+	changed, err = ConnectHermesMessaging(path, punkPath, serverURL)
+	if err != nil || changed {
+		t.Fatalf("reconnect: changed=%v err=%v", changed, err)
+	}
+	cfg, _ := readHermesConfig(t, path)
+	for _, e := range cfg.Hooks["pre_llm_call"] {
+		if !strings.Contains(e.Command, ShellQuote(punkPath)) || !strings.Contains(e.Command, ShellQuote(serverURL)) {
+			t.Fatalf("unquoted command: %q", e.Command)
+		}
+	}
+}

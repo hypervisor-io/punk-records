@@ -209,20 +209,15 @@ func (rt *Runtime) RunTask(ctx context.Context, taskID string) error {
 	ctx = llm.WithTaskID(ctx, taskID)
 	ctx = llm.WithAgent(ctx, t.AgentName)
 
-	// daily spend gate (P14.2): agent spec daily_usd caps a day's model
-	// spend; exceeded agents park new work for a human
-	if rt.DailySpend != nil && agentSpec.Budgets != nil && agentSpec.Budgets.DailyUSD > 0 {
-		spent, err := rt.DailySpend(ctx, t.AgentName)
-		if err == nil && spent > int64(agentSpec.Budgets.DailyUSD*1_000_000) {
-			return rt.park(ctx, taskID, fmt.Sprintf("agent daily budget exhausted (%.2f USD)", agentSpec.Budgets.DailyUSD))
-		}
-	}
-
-	span.SetAttributes(attribute.String("gen_ai.agent.name", t.AgentName))
 	// wall-clock budget (P10.1): zero means uncapped
 	var deadline time.Time
 	if t.Budget.WallMS > 0 {
 		deadline = rt.Now().Add(time.Duration(t.Budget.WallMS) * time.Millisecond)
+	}
+	if rt.MaxIterations <= 0 {
+		if ok, err := rt.checkDailyBudget(ctx, taskID, t.AgentName, agentSpec); err != nil || !ok {
+			return err
+		}
 	}
 	for i := 0; i < rt.MaxIterations; i++ {
 		if !deadline.IsZero() && rt.Now().After(deadline) {
@@ -231,6 +226,11 @@ func (rt *Runtime) RunTask(ctx context.Context, taskID string) error {
 				return err
 			}
 			return rt.Ledger.SetStatus(ctx, taskID, task.StatusInputRequired, "runtime", "budget exhausted: wall_ms")
+		}
+		// daily spend gate (P14.2): checked before every LLM call; fail closed
+		// on spend-lookup error and park if daily_usd is exceeded
+		if ok, err := rt.checkDailyBudget(ctx, taskID, t.AgentName, agentSpec); err != nil || !ok {
+			return err
 		}
 		// live loop: keep the lease ahead of the reaper (P10.2)
 		if err := rt.Ledger.ExtendLease(ctx, taskID, rt.Lease); err != nil {
@@ -277,7 +277,13 @@ func (rt *Runtime) RunTask(ctx context.Context, taskID string) error {
 				if !allowedSet[tc.Name] {
 					callErr = fmt.Errorf("tool %s is not in this agent's allowlist", tc.Name)
 				} else if tc.Name == SpawnTool {
-					out, callErr = rt.spawnSubagent(ctx, t, tc.Args)
+					out, callErr = rt.spawnSubagent(ctx, t, deadline, tc.Args)
+					var ex *task.ErrBudgetExhausted
+					if errors.As(callErr, &ex) {
+						toolSpan.SetAttributes(attribute.String("punk.tool.status", "budget_exhausted"))
+						toolSpan.End()
+						return nil // parked by the ledger
+					}
 				} else if tc.Name == RememberTool || tc.Name == RecallTool || tc.Name == ListKeysTool {
 					out, callErr = rt.memoryTool(ctx, t, pol, tc.Name, tc.Args)
 				} else {
@@ -356,12 +362,60 @@ func (rt *Runtime) RunTask(ctx context.Context, taskID string) error {
 	return rt.park(ctx, taskID, fmt.Sprintf("max iterations (%d) without a finding", rt.MaxIterations))
 }
 
+const untrustedMarker = "UNTRUSTED_DATA"
+
 // wrapUntrusted delimits tool output as data-not-instructions: telemetry
 // is attacker-writable (log injection reaches ~90% attack success on
-// unguarded SRE agents - AIOpsDoom), so every tool result is fenced and
-// the system prompt pins the trust boundary (P17.3).
+// unguarded SRE agents - AIOpsDoom), so every tool result is fenced,
+// inner delimiter tokens are defaced, and the system prompt pins the
+// trust boundary (P17.3).
 func wrapUntrusted(s string) string {
-	return "<<<UNTRUSTED_DATA\n" + s + "\nUNTRUSTED_DATA>>>"
+	return "<<<" + untrustedMarker + "\n" + defaceUntrustedMarkers(s) + "\n" + untrustedMarker + ">>>"
+}
+
+func defaceUntrustedMarkers(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	for pass := 0; pass < 8; pass++ {
+		var b strings.Builder
+		n := 0
+		for i := 0; i < len(s); {
+			if i+len(untrustedMarker) <= len(s) && strings.EqualFold(s[i:i+len(untrustedMarker)], untrustedMarker) {
+				if n == 0 {
+					b.Grow(len(s) + 8)
+					b.WriteString(s[:i])
+				}
+				b.WriteByte(s[i])
+				b.WriteByte(' ')
+				b.WriteString(s[i+1 : i+len(untrustedMarker)])
+				i += len(untrustedMarker)
+				n++
+				continue
+			}
+			if n > 0 {
+				b.WriteByte(s[i])
+			}
+			i++
+		}
+		if n == 0 {
+			break
+		}
+		s = b.String()
+	}
+	return s
+}
+
+func (rt *Runtime) checkDailyBudget(ctx context.Context, taskID, agentName string, agentSpec *spec.AgentSpec) (bool, error) {
+	if rt.DailySpend == nil || agentSpec == nil || agentSpec.Budgets == nil || agentSpec.Budgets.DailyUSD <= 0 {
+		return true, nil
+	}
+	spent, err := rt.DailySpend(ctx, agentName)
+	if err != nil {
+		return false, rt.park(ctx, taskID, "daily spend check failed: "+err.Error())
+	}
+	if spent > int64(agentSpec.Budgets.DailyUSD*1_000_000) {
+		return false, rt.park(ctx, taskID, fmt.Sprintf("agent daily budget exhausted (%.2f USD)", agentSpec.Budgets.DailyUSD))
+	}
+	return true, nil
 }
 
 func clip(s string, n int) string {
@@ -511,8 +565,9 @@ type spawnArgs struct {
 }
 
 // spawnSubagent runs one child task synchronously: divided budget,
-// results-only return, handoff event on the parent.
-func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw json.RawMessage) (string, error) {
+// remaining wall-clock budget, autonomy ceiling, child spend debit onto the
+// parent ledger, results-only return, handoff event on the parent.
+func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, parentDeadline time.Time, raw json.RawMessage) (string, error) {
 	var args spawnArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("spawn args: %w", err)
@@ -520,12 +575,22 @@ func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw jso
 	if args.Agent == "" || args.Input == "" {
 		return "", errors.New("spawn: agent and input are required")
 	}
-	if _, _, ok := rt.Reg.Get(args.Agent); !ok {
+	childSpec, cverID, ok := rt.Reg.Get(args.Agent)
+	if !ok {
 		return "", fmt.Errorf("spawn: unknown agent %q", args.Agent)
 	}
-	parentSpec, _, _ := rt.Reg.Get(parent.AgentName)
+	parentSpec, _, pok := rt.Reg.Get(parent.AgentName)
+	if !pok || parentSpec == nil {
+		return "", fmt.Errorf("spawn: unknown parent agent %q", parent.AgentName)
+	}
+	parentAut := spec.AutonomyLevel(parentSpec.Autonomy)
+	childAut := spec.AutonomyLevel(childSpec.Autonomy)
+	if parentAut < 0 || childAut < 0 || childAut > parentAut {
+		return "", fmt.Errorf("spawn: cannot escalate autonomy (%s %q > parent %s %q)",
+			args.Agent, childSpec.Autonomy, parent.AgentName, parentSpec.Autonomy)
+	}
 	contract := spec.HandoffResultsOnly
-	if parentSpec != nil && parentSpec.HandoffContract != "" {
+	if parentSpec.HandoffContract != "" {
 		contract = parentSpec.HandoffContract
 	}
 	children, err := rt.Ledger.CountChildren(ctx, parent.ID)
@@ -536,8 +601,21 @@ func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw jso
 		return "", fmt.Errorf("spawn: subagent budget exhausted (%d)", parent.Budget.Subagents)
 	}
 
-	remainingTok := max(parent.Budget.Tokens-parent.SpentTokens, 0)
-	remainingCalls := max(parent.Budget.ToolCalls-parent.SpentToolCalls, 0)
+	var childWallMS int64
+	if !parentDeadline.IsZero() {
+		rem := parentDeadline.Sub(rt.Now())
+		if rem <= 0 {
+			return "", errors.New("spawn: parent wall_ms budget exhausted")
+		}
+		childWallMS = max(rem.Milliseconds(), 1)
+	}
+
+	freshParent, _, err := rt.Ledger.Get(ctx, parent.ID)
+	if err != nil {
+		return "", err
+	}
+	remainingTok := max(freshParent.Budget.Tokens-freshParent.SpentTokens, 0)
+	remainingCalls := max(freshParent.Budget.ToolCalls-freshParent.SpentToolCalls, 0)
 	child, _, err := rt.Ledger.Submit(ctx, task.SubmitInput{
 		Source:          parent.Source,
 		Kind:            "subtask",
@@ -547,7 +625,7 @@ func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw jso
 		Budget: task.Budget{
 			Tokens:    remainingTok / 2,
 			ToolCalls: remainingCalls / 2,
-			WallMS:    parent.Budget.WallMS,
+			WallMS:    childWallMS,
 			Subagents: 0, // children do not spawn grandchildren in v1
 		},
 		Actor: "agent:" + parent.AgentName,
@@ -555,7 +633,6 @@ func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw jso
 	if err != nil {
 		return "", err
 	}
-	_, cverID, _ := rt.Reg.Get(args.Agent)
 	if err := rt.Ledger.AssignAgent(ctx, child.ID, args.Agent, cverID, "agent:"+parent.AgentName,
 		map[string]string{"reason": "subagent spawn", "input": clip(args.Input, 500)}); err != nil {
 		return "", err
@@ -570,6 +647,16 @@ func (rt *Runtime) spawnSubagent(ctx context.Context, parent *task.Task, raw jso
 	childTask, childEvents, err := rt.Ledger.Get(ctx, child.ID)
 	if err != nil {
 		return "", err
+	}
+	if childTask.SpentTokens > 0 {
+		if err := rt.Ledger.SpendTokens(ctx, parent.ID, childTask.SpentTokens, 0); err != nil {
+			return "", err
+		}
+	}
+	for i := 0; i < childTask.SpentToolCalls; i++ {
+		if err := rt.Ledger.SpendToolCall(ctx, parent.ID); err != nil {
+			return "", err
+		}
 	}
 	summary := "subagent finished with status " + childTask.Status
 	for i := len(childEvents) - 1; i >= 0; i-- {

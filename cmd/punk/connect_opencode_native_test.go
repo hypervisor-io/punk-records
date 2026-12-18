@@ -226,7 +226,7 @@ func TestConnectExportsShellEnv(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !strings.Contains(string(env), "export PUNK_URL='http://127.0.0.1:19090'") || !strings.Contains(string(env), "export PUNK_API_KEY='prk_test'") {
+			if err != nil || !strings.Contains(string(env), "export PUNK_URL=http://127.0.0.1:19090") || !strings.Contains(string(env), "export PUNK_API_KEY=prk_test") {
 				t.Fatalf("env %v:\n%s", err, env)
 			}
 			rc, _ := os.ReadFile(filepath.Join(home, ".bashrc"))

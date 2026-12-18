@@ -7,7 +7,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -60,7 +62,13 @@ func Open(driver, dsn string) (*DB, error) {
 	var err error
 	switch driver {
 	case "sqlite":
-		d, err = sql.Open("sqlite", dsn+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
+		pragmas := []string{"_pragma=journal_mode(WAL)", "_pragma=foreign_keys(ON)", "_pragma=busy_timeout(5000)"}
+		if !strings.Contains(dsn, "auto_vacuum") && isFreshSQLiteFile(dsn) {
+			// auto_vacuum must be set before the first schema page exists; never
+			// rewrite or VACUUM an existing multi-GB database on open.
+			pragmas = append([]string{"_pragma=auto_vacuum(INCREMENTAL)"}, pragmas...)
+		}
+		d, err = sql.Open("sqlite", appendSQLitePragmas(dsn, pragmas...))
 		if err == nil {
 			// modernc/sqlite serializes writes; a single connection avoids
 			// SQLITE_BUSY between concurrent write txs in-process.
@@ -97,7 +105,7 @@ func Open(driver, dsn string) (*DB, error) {
 		// The main connection has already switched the file to WAL, which
 		// is what lets these readers run beside it. A read pool that
 		// fails to open costs only the separation: Reader falls back.
-		r, err := sql.Open("sqlite", dsn+"?_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+		r, err := sql.Open("sqlite", appendSQLitePragmas(dsn, "_pragma=query_only(1)", "_pragma=busy_timeout(5000)"))
 		if err == nil {
 			r.SetMaxOpenConns(readPoolSize)
 			pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -131,20 +139,71 @@ func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // Rebind rewrites $N placeholders to SQLite's ?N positional form. All SQL
 // in the codebase is written with $N; call Rebind at the query site.
+// Placeholders inside single-quoted string literals (including '' escapes)
+// are left untouched.
 func (d *DB) Rebind(query string) string {
 	if d.Driver != "sqlite" {
 		return query
 	}
 	var b strings.Builder
 	b.Grow(len(query))
+	inQuote := false
 	for i := 0; i < len(query); i++ {
-		if query[i] == '$' && i+1 < len(query) && query[i+1] >= '0' && query[i+1] <= '9' {
+		c := query[i]
+		if c == '\'' {
+			b.WriteByte(c)
+			if inQuote && i+1 < len(query) && query[i+1] == '\'' {
+				b.WriteByte(query[i+1])
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && c == '$' && i+1 < len(query) && query[i+1] >= '0' && query[i+1] <= '9' {
 			b.WriteByte('?')
 			continue
 		}
-		b.WriteByte(query[i])
+		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+func appendSQLitePragmas(dsn string, pragmas ...string) string {
+	if len(pragmas) == 0 {
+		return dsn
+	}
+	sep := "?"
+	switch {
+	case strings.HasSuffix(dsn, "?") || strings.HasSuffix(dsn, "&"):
+		sep = ""
+	case strings.Contains(dsn, "?"):
+		sep = "&"
+	}
+	return dsn + sep + strings.Join(pragmas, "&")
+}
+
+func isFreshSQLiteFile(dsn string) bool {
+	if strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory") {
+		return false
+	}
+	path, _, _ := strings.Cut(dsn, "?")
+	if strings.HasPrefix(path, "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return false
+		}
+		if u.Path != "" {
+			path = u.Path
+		} else if u.Opaque != "" {
+			path = u.Opaque
+		}
+	}
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return errors.Is(err, os.ErrNotExist) || (err == nil && info.Size() == 0)
 }
 
 // dbTimeFormat is fixed-width RFC3339 with nanoseconds so stored strings
@@ -161,23 +220,4 @@ func TimeFromDB(s string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("bad db timestamp %q: %w", s, err)
 	}
 	return t, nil
-}
-
-// BackupSQLite writes a consistent snapshot of a SQLite database using
-// VACUUM INTO. State lives in the DB and specs live in git, so this is
-// the whole disaster-recovery story for the sqlite deployment shape.
-// Postgres deployments use pg_dump; calling this there is an error.
-func (d *DB) BackupSQLite(ctx context.Context, dst string) error {
-	if d.Driver != "sqlite" {
-		return fmt.Errorf("backup: driver %s not supported here; use pg_dump", d.Driver)
-	}
-	if _, err := os.Stat(dst); err == nil {
-		return fmt.Errorf("backup: %s already exists", dst)
-	}
-	_, err := d.ExecContext(ctx, "VACUUM INTO "+sqliteQuote(dst))
-	return err
-}
-
-func sqliteQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

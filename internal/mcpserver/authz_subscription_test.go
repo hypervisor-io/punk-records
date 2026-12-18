@@ -352,3 +352,63 @@ func TestSubscriptionRegistryBindsSessionSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSubscriptionsPreferClosedAndPerSubjectCap(t *testing.T) {
+	subs := newSubscriptions()
+	subs.maxSessions = 3
+	subs.maxPerSubject = 2
+
+	alice1 := &mcp.ServerSession{}
+	alice2 := &mcp.ServerSession{}
+	alice3 := &mcp.ServerSession{}
+	aliceGate := fakeSubjectGate{subject: "alice", allow: true}
+
+	if err := subs.add("punk://memory/ns-a/a1", alice1, aliceGate); err != nil {
+		t.Fatal(err)
+	}
+	if err := subs.add("punk://memory/ns-a/a2", alice2, aliceGate); err != nil {
+		t.Fatal(err)
+	}
+	// Mark alice2 closed and add alice3: alice2 must be evicted before live alice1,
+	// even though alice1 is older.
+	subs.markClosed(alice2)
+	if err := subs.add("punk://memory/ns-a/a3", alice3, aliceGate); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := subs.snapshot("punk://memory/ns-a/a1")[alice1]; !ok {
+		t.Fatal("live alice1 was evicted instead of closed alice2")
+	}
+	if _, ok := subs.snapshot("punk://memory/ns-a/a2")[alice2]; ok {
+		t.Fatal("closed alice2 should have been evicted")
+	}
+
+	// Now alice has 2 live sessions (alice1, alice3 = maxPerSubject). Adding a1..a4 hits
+	// per-subject cap (2): oldest alice1 is evicted for alice4.
+	alice4 := &mcp.ServerSession{}
+	if err := subs.add("punk://memory/ns-a/a4", alice4, aliceGate); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := subs.snapshot("punk://memory/ns-a/a1")[alice1]; ok {
+		t.Fatal("per-subject cap should have evicted oldest alice1")
+	}
+
+	// Fill remaining global slot (3rd slot) with bob1.
+	bobGate := fakeSubjectGate{subject: "bob", allow: true}
+	bob1 := &mcp.ServerSession{}
+	if err := subs.add("punk://memory/ns-a/b1", bob1, bobGate); err != nil {
+		t.Fatal(err)
+	}
+	// Global cap (3) is full (alice3, alice4, bob1); carol cannot evict alice's or bob's
+	// live sessions and must be rejected.
+	carolGate := fakeSubjectGate{subject: "carol", allow: true}
+	carol1 := &mcp.ServerSession{}
+	if err := subs.add("punk://memory/ns-a/c1", carol1, carolGate); err == nil {
+		t.Fatal("expected refusal when global cap is occupied by other subjects' live sessions")
+	}
+	if _, ok := subs.snapshot("punk://memory/ns-a/a3")[alice3]; !ok {
+		t.Fatal("alice3 must not be evicted by another user's session cap failure")
+	}
+	if _, ok := subs.snapshot("punk://memory/ns-a/b1")[bob1]; !ok {
+		t.Fatal("bob1 must not be evicted by another user's session cap failure")
+	}
+}

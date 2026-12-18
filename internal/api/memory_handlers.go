@@ -262,10 +262,20 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	writeFacts(facts)
 }
 
+var memoryKeepalive = 15 * time.Second
+
 // handleMemoryEvents streams memory changes for a namespace prefix over
 // SSE, fed by the outbox tailer through the bus (P12.3): the wake-on-
 // change surface consumers poll-free.
 func (s *Server) handleMemoryEvents(w http.ResponseWriter, r *http.Request) {
+	ns := chi.URLParam(r, "ns")
+	slots, ok := s.acquireStream(r, ns, "memory-events")
+	if !ok {
+		writeRateLimited(w, "too many concurrent streams")
+		return
+	}
+	defer s.releaseStream(slots)
+
 	if s.bus == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "event bus not wired"})
 		return
@@ -275,7 +285,6 @@ func (s *Server) handleMemoryEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
 	}
-	ns := chi.URLParam(r, "ns")
 	prefix := r.URL.Query().Get("prefix")
 	events, cancel := s.bus.Subscribe()
 	defer cancel()
@@ -288,14 +297,28 @@ func (s *Server) handleMemoryEvents(w http.ResponseWriter, r *http.Request) {
 	// A02: the initial access is path-enforced by the A01 hook (GET =>
 	// read on {ns}), but the stream outlives that one check: the
 	// credential that opened the stream AND the namespace grant are
-	// rechecked before every delivery, so revoking either mid-stream
-	// closes the connection instead of continuing to notify.
+	// rechecked before every delivery and on keepalive ticks, so revoking
+	// either mid-stream closes the connection instead of staying open or
+	// continuing to notify.
 	subject := verifiedSubject(r)
 	keyID := verifiedKeyID(r)
+	if !s.streamAllowed(r.Context(), keyID, subject, ns, authz.OpRead) {
+		return
+	}
+	keep := time.NewTicker(memoryKeepalive)
+	defer keep.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keep.C:
+			if !s.streamAllowed(r.Context(), keyID, subject, ns, authz.OpRead) {
+				return
+			}
+			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+				return
+			}
+			fl.Flush()
 		case e, open := <-events:
 			if !open {
 				return

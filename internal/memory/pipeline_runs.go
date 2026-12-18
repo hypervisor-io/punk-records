@@ -587,6 +587,51 @@ func (s *Store) ListPipelineRuns(ctx context.Context, ns, stage, status string, 
 	return out, rows.Err()
 }
 
+const pipelineSweepBatch = 1000
+
+// SweepPipelineRuns deletes terminal pipeline run rows (succeeded, failed,
+// superseded) older than maxAge in bounded batches. Pending and running
+// rows are never deleted.
+func (s *Store) SweepPipelineRuns(ctx context.Context, maxAge time.Duration) (int64, error) {
+	return s.sweepPipelineRuns(ctx, maxAge, pipelineSweepBatch)
+}
+
+func (s *Store) sweepPipelineRuns(ctx context.Context, maxAge time.Duration, batch int) (int64, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	if batch <= 0 {
+		batch = pipelineSweepBatch
+	}
+	cutoff := store.TimeToDB(s.now().Add(-maxAge))
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		res, err := s.db.ExecContext(ctx, s.db.Rebind(`
+			DELETE FROM memory_pipeline_runs
+			WHERE id IN (
+				SELECT id FROM memory_pipeline_runs
+				WHERE status IN ('succeeded', 'failed', 'superseded')
+				  AND COALESCE(finished_at, created_at) < $1
+				LIMIT $2
+			)`), cutoff, batch)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < int64(batch) {
+			break
+		}
+	}
+	return total, nil
+}
+
 // Work preview (task P02): the read-only half of the pipeline record. A
 // dry-run answers "what would this ingest change, and what stage work
 // would that create" before anything is written, so the two questions

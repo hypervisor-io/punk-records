@@ -1,0 +1,21 @@
+# Hardened configuration for central server deployments behind deploy/Caddyfile.
+# Mount as /app/config.yaml (or copy to config.yaml) and provision keys/grants
+# locally via `punk apikey create` and `punk authz grant` before exposing ingress.
+
+http:
+  addr: ":9090"
+  # Trust X-Forwarded-For only from the docker-compose punk-net bridge subnet.
+  trusted_proxies:
+    - "172.28.0.0/24"
+
+db:
+  driver: sqlite
+  dsn: /data/punk.db
+
+specs:
+  dir: /app/specs
+
+# Deny-by-default namespace authorization: zero-key bootstrap and ungranted
+# subjects are denied on namespace routes even before keys are provisioned.
+authz:
+  enforcement: deny

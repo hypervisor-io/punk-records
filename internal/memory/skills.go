@@ -627,8 +627,9 @@ FROM memories_fts f
 JOIN memories m ON m.rowid = f.rowid
 WHERE memories_fts MATCH $2 AND m.namespace_id = $1 AND m.action <> 'tombstone'
   AND m.key LIKE $5 ESCAPE '\'
-  AND m.created_at = (SELECT MAX(created_at) FROM memories
-                      WHERE namespace_id = m.namespace_id AND key = m.key)
+  AND m.id = (SELECT m2.id FROM memories m2
+              WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+              ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
   AND (m.expiration_date IS NULL OR m.expiration_date > $4)
 ORDER BY rank
 LIMIT $3`
@@ -639,8 +640,9 @@ FROM memories m
 WHERE m.body_tsv @@ to_tsquery('english', $2)
   AND m.namespace_id = $1 AND m.action <> 'tombstone'
   AND m.key LIKE $5 ESCAPE '\'
-  AND m.created_at = (SELECT MAX(created_at) FROM memories
-                      WHERE namespace_id = m.namespace_id AND key = m.key)
+  AND m.id = (SELECT m2.id FROM memories m2
+              WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+              ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
   AND (m.expiration_date IS NULL OR m.expiration_date > $4)
 ORDER BY ts_rank(m.body_tsv, to_tsquery('english', $2)) DESC, m.key ASC
 LIMIT $3`

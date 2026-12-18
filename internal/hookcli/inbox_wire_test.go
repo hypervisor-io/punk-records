@@ -19,10 +19,9 @@ func TestPunkInboxHookCommandShape(t *testing.T) {
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
-	// A path with whitespace is double-quoted, same as every other
-	// punk-managed command (quotePunkPath).
+	// A path with whitespace or shell metacharacters is POSIX single-quoted.
 	got = punkInboxHookCommand("/opt/my tools/punk", "hermes", "context", "", "http://localhost:9090", "")
-	want = `"/opt/my tools/punk" hook inbox --client hermes --mode context --url http://localhost:9090 --messaging`
+	want = `'/opt/my tools/punk' hook inbox --client hermes --mode context --url http://localhost:9090 --messaging`
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
@@ -42,14 +41,22 @@ func TestIsPunkManagedInboxPrecision(t *testing.T) {
 	if !isPunkManagedInbox(punkInboxHookCommand(p, "cursor", "continue", "", "http://other:1", "x"), p, "cursor") {
 		t.Fatal("a stale mode/url/ns is still ours to replace")
 	}
-	// Quoted path (whitespace quoting) is tolerated.
+	// Quoted path (whitespace / metacharacters) is tolerated.
 	if !isPunkManagedInbox(`"/opt/my tools/punk" hook inbox --client cursor --mode context --url http://x --messaging`, "/opt/my tools/punk", "cursor") {
-		t.Fatal("quoted path not detected")
+		t.Fatal("legacy double-quoted path not detected")
+	}
+	hostilePath := "/opt/it's $(id);x/punk"
+	hostileCmd := punkInboxHookCommand(hostilePath, "cursor", "context", "", "http://x;id", "ns '$(id)'")
+	if !isPunkManagedInbox(hostileCmd, hostilePath, "cursor") {
+		t.Fatalf("single-quoted hostile command not detected: %q", hostileCmd)
 	}
 	// Binary relocated: the fallback marker claims any "punk hook inbox
 	// --client cursor" invocation regardless of the stale path.
 	if !isPunkManagedInbox("/old/bin/punk hook inbox --client cursor --mode context --url http://x --messaging", p, "cursor") {
 		t.Fatal("relocated-binary fallback not detected")
+	}
+	if !isPunkManagedInbox("'/old/it'\\''s/punk' hook inbox --client cursor --mode context --url 'http://x;id' --messaging", p, "cursor") {
+		t.Fatal("relocated single-quoted binary fallback not detected")
 	}
 
 	for _, foreign := range []string{

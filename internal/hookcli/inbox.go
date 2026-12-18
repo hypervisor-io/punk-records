@@ -118,14 +118,15 @@ type InboxMessage struct {
 // InboxPayload is what a client's native hook stdin tells the inbox.
 // Raw keeps the original bytes for adapter-specific fields.
 type InboxPayload struct {
-	Client         string
-	Event          string
-	SessionID      string
-	CWD            string
-	StopHookActive bool  // Claude Code, Codex, Copilot Stop re-entry flag
-	LoopCount      int   // Cursor stop loop_count
-	FullyIdle      *bool // Antigravity Stop fullyIdle
-	Raw            json.RawMessage
+	Client             string
+	Event              string
+	SessionID          string
+	CWD                string
+	StopHookActive     bool  // Claude Code, Codex, Copilot Stop re-entry flag
+	ContinuationActive bool  // Antigravity Stop continuationActive flag
+	LoopCount          int   // Cursor stop loop_count
+	FullyIdle          *bool // Antigravity Stop fullyIdle
+	Raw                json.RawMessage
 }
 
 // Delivery is the one struct every reply writer renders from.
@@ -417,17 +418,29 @@ func parseCursorInboxPayload(event string, raw []byte) (InboxPayload, error) {
 		LoopCount: m.integer("loop_count"), Raw: raw}, nil
 }
 
-// parseAntigravityInboxPayload: conversationId and workspacePaths[0]
-// (antigravityCWD); the event only ever comes from --event because
-// Antigravity payloads do not name it.
+// parseAntigravityInboxPayload: conversationId, cwd (falling back to
+// workspacePaths[0]), hookEventName (with --event winning when supplied),
+// fullyIdle, and continuationActive.
 func parseAntigravityInboxPayload(event string, raw []byte) (InboxPayload, error) {
 	m, err := decodeObj(raw)
 	if err != nil {
 		return InboxPayload{}, err
 	}
-	p := InboxPayload{Event: event, SessionID: m.str("conversationId"), CWD: m.firstStr("workspacePaths"), Raw: raw}
+	cwd := m.str("cwd")
+	if cwd == "" {
+		cwd = m.firstStr("workspacePaths")
+	}
+	p := InboxPayload{
+		Event:     pickEvent(event, m.str("hookEventName")),
+		SessionID: m.str("conversationId"),
+		CWD:       cwd,
+		Raw:       raw,
+	}
 	if b, ok := m.boolean("fullyIdle"); ok {
 		p.FullyIdle = &b
+	}
+	if b, ok := m.boolean("continuationActive"); ok {
+		p.ContinuationActive = b
 	}
 	return p, nil
 }
@@ -1122,7 +1135,8 @@ func (a inboxAPI) register(role string) error {
 	var out struct {
 		Status string `json:"status"`
 	}
-	if err := inboxDo(context.Background(), http.MethodPost, a.nsURL("/members"), a.key, map[string]string{"agent": a.address, "role": role}, &out); err != nil {
+	body := map[string]any{"agent": a.address, "role": role, "preserve_role": true}
+	if err := inboxDo(context.Background(), http.MethodPost, a.nsURL("/members"), a.key, body, &out); err != nil {
 		return err
 	}
 	if out.Status != "registered" {

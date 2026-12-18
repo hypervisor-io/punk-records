@@ -329,15 +329,24 @@ func wakeEnsure(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 	// pointer and record back instead of an honest but silent gap.
 	oldRec, hadOld := wakeReadListener(dir)
 	oldRunning := hadOld && wakeWorkerRunning(dir, oldRec)
-	wakeCancelGenerations(dir) // supersede: old workers cancel on their markers
+	// Cancel old control markers without removing gen/<oldGen>/worker.lock
+	// before the replacement spawn succeeds, so a rollback keeps the
+	// running worker's lifetime lock intact.
+	wakeCancelMarkers(dir)
 
 	generation, err := wakeNewGeneration()
 	if err != nil {
+		if oldRunning {
+			wakeRestoreGeneration(dir, oldRec)
+		}
 		wakeNote(errw, "generation mint failed; no listener ensured")
 		return
 	}
 	genDir := wakeGenerationDir(dir, generation)
 	if err := os.MkdirAll(genDir, 0o700); err != nil {
+		if oldRunning {
+			wakeRestoreGeneration(dir, oldRec)
+		}
 		wakeNote(errw, "state dir unavailable; no listener ensured")
 		return
 	}
@@ -346,10 +355,18 @@ func wakeEnsure(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 	// superseded worker cancels itself on the removed old marker.
 	marker := filepath.Join(genDir, wakeControlFile)
 	if err := writeAtomic(marker, []byte(generation+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(genDir)
+		if oldRunning {
+			wakeRestoreGeneration(dir, oldRec)
+		}
 		wakeNote(errw, "control marker unavailable; no listener ensured")
 		return
 	}
 	if err := writeAtomic(filepath.Join(dir, wakeCurrentFile), []byte(generation), 0o600); err != nil {
+		_ = os.RemoveAll(genDir)
+		if oldRunning {
+			wakeRestoreGeneration(dir, oldRec)
+		}
 		wakeNote(errw, "control marker unavailable; no listener ensured")
 		return
 	}
@@ -357,12 +374,18 @@ func wakeEnsure(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 	cc.ControlPath = marker
 	cfgJSON, err := json.Marshal(cc)
 	if err != nil {
+		_ = os.RemoveAll(genDir)
+		if oldRunning {
+			wakeRestoreGeneration(dir, oldRec)
+		} else {
+			wakeCancelGenerations(dir)
+		}
 		wakeNote(errw, "config encode failed; no listener ensured")
 		return
 	}
 	pid, err := wakeSpawn(wakeWorkerCommand(cc), cfgJSON, filepath.Join(genDir, wakeWorkerLog), dir)
 	if err != nil {
-		wakeCancelGenerations(dir) // remove the worker that never started
+		_ = os.RemoveAll(genDir) // remove the worker that never started
 		if oldRunning {
 			// Roll back: the previous worker still holds its lifetime
 			// lock, so it is alive (or exiting and the next ensure
@@ -371,10 +394,12 @@ func wakeEnsure(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 			wakeRestoreGeneration(dir, oldRec)
 			wakeNote(errw, "listener failed to start; previous listener kept")
 		} else {
+			wakeCancelGenerations(dir)
 			wakeNote(errw, "listener failed to start")
 		}
 		return
 	}
+	wakePruneOldGenerations(dir, generation)
 	rec := wakeListenerRecord{PID: pid, Generation: generation, Fingerprint: fingerprint,
 		Endpoint: endpoint, Namespace: ns, URL: opts.BaseURL,
 		StartedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -405,17 +430,17 @@ func wakeStop(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 		return
 	}
 	dir := wakeSessionDir(client, sessionID)
-	if rec, ok := wakeReadListener(dir); ok {
+	wakeTeardownGuardedLocked(dir, func(rec wakeListenerRecord) bool {
 		if ep, _, _, eerr := wakeEndpoint(client); eerr == nil && rec.Endpoint != "" && ep != rec.Endpoint {
 			wakeNote(errw, "listener endpoint differs; leaving it alone")
-			return
+			return false
 		}
 		if rec.URL != "" && opts.BaseURL != "" && rec.URL != opts.BaseURL {
 			wakeNote(errw, "listener server differs; leaving it alone")
-			return
+			return false
 		}
-	}
-	wakeTeardownLocked(dir, errw)
+		return true
+	}, errw)
 }
 
 // wakeTeardownLocked removes the current generation's marker and the
@@ -424,6 +449,10 @@ func wakeStop(client string, opts WakeOpts, stdin io.Reader, errw io.Writer) {
 // budget state is left intact so a later ensure keeps the storm-cap
 // history.
 func wakeTeardownLocked(dir string, errw io.Writer) {
+	wakeTeardownGuardedLocked(dir, nil, errw)
+}
+
+func wakeTeardownGuardedLocked(dir string, allow func(wakeListenerRecord) bool, errw io.Writer) {
 	if _, err := os.Stat(dir); err != nil {
 		return // nothing was ever ensured for this session
 	}
@@ -435,7 +464,42 @@ func wakeTeardownLocked(dir string, errw io.Writer) {
 		return
 	}
 	defer unlock()
+	if allow != nil {
+		if rec, ok := wakeReadListener(dir); ok && !allow(rec) {
+			return
+		}
+	}
 	wakeCancelGenerations(dir)
+}
+
+// wakeCancelMarkers removes control markers, current pointer, and listener
+// record while leaving gen/<gen>/worker.lock intact until replacement spawn
+// succeeds. Caller holds the lifecycle lock.
+func wakeCancelMarkers(dir string) {
+	if entries, err := os.ReadDir(filepath.Join(dir, wakeGenDir)); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				_ = os.Remove(filepath.Join(dir, wakeGenDir, e.Name(), wakeControlFile))
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(dir, wakeLegacyControl))
+	_ = os.Remove(filepath.Join(dir, wakeCurrentFile))
+	_ = os.Remove(filepath.Join(dir, wakeListenerFile))
+}
+
+// wakePruneOldGenerations removes superseded generation directories once a
+// replacement spawn has succeeded. Caller holds the lifecycle lock.
+func wakePruneOldGenerations(dir, keepGen string) {
+	entries, err := os.ReadDir(filepath.Join(dir, wakeGenDir))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Name() != keepGen {
+			_ = os.RemoveAll(filepath.Join(dir, wakeGenDir, e.Name()))
+		}
+	}
 }
 
 // wakeCancelGenerations removes every control marker the lifecycle may

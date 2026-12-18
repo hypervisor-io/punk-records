@@ -339,3 +339,84 @@ func TestJoinInAgentToolset(t *testing.T) {
 		t.Fatalf("lean join = %s, want a minted address in ns-t", raw)
 	}
 }
+
+func TestCrossNamespaceInboxBindingHijackBlocked(t *testing.T) {
+	g := mcpAuthzRigNew(t, true)
+	ctx := context.Background()
+	if err := g.az.Grant(ctx, "alice", "ns-good", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "alice", "ns-good", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "alice", "ns-good-2", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	eveTok, err := g.keys.Create(ctx, "eve-key", "eve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "eve", "ns-evil", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "eve", "ns-evil", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := g.connect(t)
+	var out joinWire
+	callJSON(t, alice, "join", map[string]any{"namespace": "ns-good", "address": "victim:hook-1"}, &out)
+
+	info, ok, err := g.reg.InboxBindingInfo(ctx, "victim:hook-1")
+	if err != nil || !ok || info.Namespace != "ns-good" || info.SetBy != "alice" {
+		t.Fatalf("initial binding = (%+v, %v, %v), want ns-good set_by=alice", info, ok, err)
+	}
+
+	// Eve holds write on ns-evil ONLY and tries to hijack victim:hook-1 via join and register(inbox:true).
+	g.token = eveTok
+	eve := g.connect(t)
+	if outStr, _, hadErr := call(t, eve, "join", map[string]any{"namespace": "ns-evil", "address": "victim:hook-1"}); !hadErr {
+		t.Fatalf("eve join hijacked ns-good's bound agent: %s", outStr)
+	}
+	if outStr, _, hadErr := call(t, eve, "register", map[string]any{"namespace": "ns-evil", "agent": "victim:hook-1", "inbox": true}); !hadErr {
+		t.Fatalf("eve register(inbox:true) hijacked ns-good's bound agent: %s", outStr)
+	}
+	// Verify ns-good binding and ns-evil membership stay untouched.
+	afterInfo, ok, err := g.reg.InboxBindingInfo(ctx, "victim:hook-1")
+	if err != nil || !ok || afterInfo.Namespace != "ns-good" || afterInfo.SetBy != "alice" {
+		t.Fatalf("binding modified after hijack attempt: (%+v, %v, %v)", afterInfo, ok, err)
+	}
+	if evilMembers, err := g.reg.Members(ctx, "ns-evil"); err != nil || len(evilMembers) != 0 {
+		t.Fatalf("denied hijack polluted ns-evil members: %+v (%v)", evilMembers, err)
+	}
+
+	// Unowned pre-existing binding in ns-good cannot be hijacked by Eve either.
+	if err := g.reg.Register(ctx, "ns-good", "unowned:hook", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.reg.SetInboxBinding(ctx, "ns-good", "unowned:hook"); err != nil {
+		t.Fatal(err)
+	}
+	if outStr, _, hadErr := call(t, eve, "join", map[string]any{"namespace": "ns-evil", "address": "unowned:hook"}); !hadErr {
+		t.Fatalf("eve hijacked unowned ns-good binding: %s", outStr)
+	}
+
+	// Legitimate owner Alice CAN rebind her own agent to ns-good-2.
+	callJSON(t, alice, "join", map[string]any{"namespace": "ns-good-2", "address": "victim:hook-1"}, &out)
+	if out.Namespace != "ns-good-2" {
+		t.Fatalf("alice rebind = %+v, want ns-good-2", out)
+	}
+	// Same-subject rebind on register(inbox:true) also succeeds.
+	var regOut struct {
+		Status    string `json:"status"`
+		Namespace string `json:"namespace"`
+		Agent     string `json:"agent"`
+	}
+	callJSON(t, alice, "register", map[string]any{"namespace": "ns-good", "agent": "victim:hook-1", "inbox": true}, &regOut)
+	if regOut.Status != "registered" || regOut.Namespace != "ns-good" || regOut.Agent != "victim:hook-1" {
+		t.Fatalf("alice register(inbox:true) rebind = %+v", regOut)
+	}
+	if rebound, ok, err := g.reg.InboxBindingInfo(ctx, "victim:hook-1"); err != nil || !ok || rebound.Namespace != "ns-good" || rebound.SetBy != "alice" {
+		t.Fatalf("rebound binding = (%+v, %v, %v), want ns-good set_by=alice", rebound, ok, err)
+	}
+}

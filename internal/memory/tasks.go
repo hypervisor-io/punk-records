@@ -35,12 +35,14 @@ func (s *Store) TaskCounts(ctx context.Context, ns string) (TaskCounts, error) {
 	}
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`
 		SELECT m.key, substr(m.body, 1, 40) FROM memories m
-		JOIN (
-		    SELECT key, MAX(created_at) AS mc FROM memories
-		    WHERE namespace_id = $1 AND key LIKE $2 ESCAPE '\'
-		    GROUP BY key
-		) latest ON m.key = latest.key AND m.created_at = latest.mc
-		WHERE m.namespace_id = $1 AND m.action <> 'tombstone'`),
+		WHERE m.namespace_id = $1 AND m.key LIKE $2 ESCAPE '\'
+		  AND m.action <> 'tombstone'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories m2
+		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		        AND m2.created_at >= m.created_at
+		        AND (m2.created_at > m.created_at OR m2.id > m.id)
+		  )`),
 		nsID, likePrefix("/tasks/"))
 	if err != nil {
 		return out, fmt.Errorf("task counts: %w", err)

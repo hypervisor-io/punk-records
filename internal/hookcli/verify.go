@@ -73,11 +73,10 @@ func verifyMCP(ctx context.Context, endpoint, apiKey, cwd, pinNS string) (Verify
 	}
 	defer func() { _ = cs.Close() }()
 	rep := VerifyReport{Instructions: cs.InitializeResult().Instructions != ""}
-	tools, err := cs.ListTools(ctx, nil)
-	if err != nil {
-		return rep, fmt.Errorf("tools/list: %w", err)
-	}
-	for _, t := range tools.Tools {
+	for t, err := range cs.Tools(ctx, nil) {
+		if err != nil {
+			return rep, fmt.Errorf("tools/list: %w", err)
+		}
 		rep.Tools = append(rep.Tools, t.Name)
 	}
 	sort.Strings(rep.Tools)
@@ -87,6 +86,9 @@ func verifyMCP(ctx context.Context, endpoint, apiKey, cwd, pinNS string) (Verify
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "whoami", Arguments: map[string]any{}})
 	if err != nil {
 		return rep, fmt.Errorf("whoami: %w", err)
+	}
+	if res.IsError {
+		return rep, fmt.Errorf("whoami returned a tool error")
 	}
 	var out struct {
 		Namespace string `json:"namespace"`
@@ -102,6 +104,9 @@ func verifyMCP(ctx context.Context, endpoint, apiKey, cwd, pinNS string) (Verify
 		if raw, err := json.Marshal(res.StructuredContent); err == nil {
 			_ = json.Unmarshal(raw, &out)
 		}
+	}
+	if strings.TrimSpace(out.Namespace) == "" {
+		return rep, fmt.Errorf("whoami returned no namespace")
 	}
 	rep.Namespace = out.Namespace
 	rep.Source = out.Source
@@ -134,6 +139,7 @@ type CaptureDestination struct {
 // connect, and no roots at all, the way Codex's native MCP client
 // connects) using the same server and credentials.
 type NamespaceAlignment struct {
+	Client        string // connect target name (e.g. "codex", "antigravity"); defaults to "codex" when empty
 	Dir           string
 	Captures      []CaptureDestination // every effective capture destination, resolved and merged
 	Capture       string               // the namespace all destinations agree on ("" when they disagree)
@@ -196,6 +202,19 @@ func (a NamespaceAlignment) Mismatch() bool {
 // server provably ignored (it resolved something else) means the
 // server does not honor X-Punk-Namespace.
 func (a NamespaceAlignment) Warnings() []string {
+	return a.WarningsFor(a.Client)
+}
+
+// WarningsFor renders Warnings parameterized with client as the connect
+// target name in remediation commands (defaulting to "codex" when both
+// client and a.Client are empty).
+func (a NamespaceAlignment) WarningsFor(client string) []string {
+	if client == "" {
+		client = a.Client
+	}
+	if client == "" {
+		client = "codex"
+	}
 	var out []string
 	distinct := a.distinctCaptures()
 	if len(distinct) > 1 {
@@ -221,7 +240,7 @@ func (a NamespaceAlignment) Warnings() []string {
 			rep VerifyReport
 		}{
 			{"MCP sessions that advertise workspace roots", a.Roots},
-			{"MCP sessions without roots support (Codex's native MCP client)", a.NoRoots},
+			{"MCP sessions without roots support", a.NoRoots},
 		} {
 			if p.rep.Namespace == "" || p.rep.Namespace == c.Namespace {
 				continue
@@ -242,17 +261,17 @@ func (a NamespaceAlignment) Warnings() []string {
 	}
 	switch {
 	case len(distinct) > 1 && a.Pinned:
-		return append(out, fmt.Sprintf("to make capture and retrieval agree, keep only the punk hook registrations that pin %s and remove the others from the files named above by hand - or rerun `punk connect codex --project` from the repository root afterwards so both sides of the connection carry %s", a.MCPPin, a.MCPPin))
+		return append(out, fmt.Sprintf("to make capture and retrieval agree, keep only the punk hook registrations that pin %s and remove the others from the files named above by hand - or rerun `punk connect %s --project` from the repository root afterwards so both sides of the connection carry %s", a.MCPPin, client, a.MCPPin))
 	case len(distinct) > 1:
-		return append(out, "to make capture and retrieval agree, keep ONE punk hook scope for this repository and remove the other punk registrations from the files named above by hand; `punk connect codex --project` from the repository root pins the remote-derived namespace into both the hooks and the MCP entry")
+		return append(out, fmt.Sprintf("to make capture and retrieval agree, keep ONE punk hook scope for this repository and remove the other punk registrations from the files named above by hand; `punk connect %s --project` from the repository root pins the remote-derived namespace into both the hooks and the MCP entry", client))
 	case honored && a.CaptureSource == "pin":
-		return append(out, fmt.Sprintf("the hook command pins %s but the MCP entry pins %s and the server honored the MCP pin - reconnect from the repository root (punk connect codex --project) so both sides of the connection carry the same namespace", a.Capture, a.MCPPin))
+		return append(out, fmt.Sprintf("the hook command pins %s but the MCP entry pins %s and the server honored the MCP pin - reconnect from the repository root (punk connect %s --project) so both sides of the connection carry the same namespace", a.Capture, a.MCPPin, client))
 	case honored:
-		return append(out, fmt.Sprintf("the MCP entry pins %s and the server honored it, but the hooks capture unpinned (the namespace derives from the hook's working directory); pin the hook side to match (punk connect codex --project from the repository root)", a.MCPPin))
+		return append(out, fmt.Sprintf("the MCP entry pins %s and the server honored it, but the hooks capture unpinned (the namespace derives from the hook's working directory); pin the hook side to match (punk connect %s --project from the repository root)", a.MCPPin, client))
 	case a.Pinned:
 		return append(out, fmt.Sprintf("this connection pins %s but the server resolved another namespace; the server does not honor X-Punk-Namespace - upgrade it", a.MCPPin))
 	default:
-		return append(out, "to make capture and retrieval agree for this repository, run `punk connect codex --project` from its root: the remote-derived namespace is pinned into both the hooks and the MCP entry (a global connection stays unpinned so every repository keeps resolving its own namespace)")
+		return append(out, fmt.Sprintf("to make capture and retrieval agree for this repository, run `punk connect %s --project` from its root: the remote-derived namespace is pinned into both the hooks and the MCP entry (a global connection stays unpinned so every repository keeps resolving its own namespace)", client))
 	}
 }
 

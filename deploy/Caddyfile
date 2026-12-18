@@ -1,4 +1,14 @@
 {$PUNK_DOMAIN} {
 	encode zstd gzip
+
+	@missing_bearer {
+		path /v1/* /mcp /mcp/*
+		not header Authorization "Bearer *"
+	}
+	respond @missing_bearer 401 {
+		body "missing bearer token"
+		close
+	}
+
 	reverse_proxy punk:9090
 }

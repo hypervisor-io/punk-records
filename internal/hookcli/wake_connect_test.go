@@ -54,15 +54,22 @@ func TestPunkWakeHookCommandAndDetector(t *testing.T) {
 	if isPunkManagedWake(cmd, p, "codex") {
 		t.Fatal("client scoping leaked")
 	}
-	// A stale path is still ours (binary relocation fallback).
+	// A stale path is still ours (binary relocation fallback), quoted or unquoted.
 	stale := "/old/bin/punk hook wake --client claude-code --action stop --url http://x --messaging"
 	if !isPunkManagedWake(stale, p, "claude-code") {
 		t.Fatal("stale path fallback lost")
 	}
-	// Quoted path with whitespace, like quotePunkPath emits.
+	if !isPunkManagedWake("'/old/it'\\''s/punk' hook wake --client claude-code --action stop --url 'http://x;id' --messaging", p, "claude-code") {
+		t.Fatal("stale single-quoted path fallback lost")
+	}
+	// Quoted path with whitespace / metacharacters.
 	quoted := punkWakeHookCommand("/opt/my tools/punk", "codex", "stop", "http://x", "")
-	if !strings.HasPrefix(quoted, `"/opt/my tools/punk"`) || !isPunkManagedWake(quoted, "/opt/my tools/punk", "codex") {
+	if !strings.HasPrefix(quoted, "'/opt/my tools/punk'") || !isPunkManagedWake(quoted, "/opt/my tools/punk", "codex") {
 		t.Fatalf("quoted command %q", quoted)
+	}
+	hostile := punkWakeHookCommand("/opt/it's $(id);x/punk", "codex", "ensure", "http://x:9090/$(id);a", "ns ' $(id)")
+	if !isPunkManagedWake(hostile, "/opt/it's $(id);x/punk", "codex") {
+		t.Fatalf("hostile single-quoted wake command not detected: %q", hostile)
 	}
 	// No secret material ever enters the command.
 	for _, c := range []string{cmd, quoted, stale} {

@@ -612,6 +612,26 @@ func (s *Store) SweepMessageRetention(ctx context.Context, ns string) (int64, er
 	return res.RowsAffected()
 }
 
+// MessageNamespaces lists every namespace that currently holds rows in
+// agent_messages, including archive namespaces that are not registered
+// in regions.
+func (s *Store) MessageNamespaces(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT namespace FROM agent_messages ORDER BY namespace`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var ns string
+		if err := rows.Scan(&ns); err != nil {
+			return nil, err
+		}
+		out = append(out, ns)
+	}
+	return out, rows.Err()
+}
+
 // WaitMessages returns agent's unread messages, blocking up to timeout
 // until at least one exists. It subscribes to b (nil = storage polling
 // only) BEFORE the first read so a send between read and subscribe

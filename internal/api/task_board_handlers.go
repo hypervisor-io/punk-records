@@ -77,6 +77,13 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	// A kanban refresh needs one consistent snapshot, with the same
+	// per-column cap and newest completed tasks first.
+	columns := r.URL.Query().Get("columns") == "1"
+	if columns && (limit == 0 || offset != 0 || order != "" || (state != "" && state != boardStateOpen)) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("columns requires a limit and all or open tasks without offset or sort"))
+		return
+	}
 	var keys []string
 	waited := false
 	if raw := r.URL.Query().Get("wait"); raw != "" {
@@ -89,6 +96,12 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request) {
 		if timeout > boardWaitMax {
 			timeout = boardWaitMax
 		}
+		slots, ok := s.acquireStream(r, ns, "task-board")
+		if !ok {
+			writeRateLimited(w, "too many concurrent waits")
+			return
+		}
+		defer s.releaseStream(slots)
 		keys = taskboard.WaitForChange(r.Context(), s.bus, ns, timeout)
 		waited = true
 		// A02: the initial GET is path-enforced by the A01 hook, but the
@@ -123,12 +136,31 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request) {
 	// Paging applies after the state filter: total is the filtered row
 	// count, counts stay whole-board, and a page past the end is empty.
 	page := boardPage{Total: len(b.Tasks), Limit: limit, Offset: offset}
-	if offset > len(b.Tasks) {
-		offset = len(b.Tasks)
-	}
-	b.Tasks = b.Tasks[offset:]
-	if limit > 0 && limit < len(b.Tasks) {
-		b.Tasks = b.Tasks[:limit]
+	if columns {
+		sort.SliceStable(b.Tasks, func(i, j int) bool {
+			a, b := b.Tasks[i], b.Tasks[j]
+			if a.State != b.State {
+				return a.State < b.State
+			}
+			return a.State == "done" && a.UpdatedAt.After(b.UpdatedAt)
+		})
+		kept := b.Tasks[:0]
+		counts := map[string]int{}
+		for _, t := range b.Tasks {
+			if counts[t.State] < limit {
+				kept = append(kept, t)
+				counts[t.State]++
+			}
+		}
+		b.Tasks = kept
+	} else {
+		if offset > len(b.Tasks) {
+			offset = len(b.Tasks)
+		}
+		b.Tasks = b.Tasks[offset:]
+		if limit > 0 && limit < len(b.Tasks) {
+			b.Tasks = b.Tasks[:limit]
+		}
 	}
 	if !waited {
 		writeJSON(w, http.StatusOK, struct {

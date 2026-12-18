@@ -269,7 +269,7 @@ func (s *Store) write(ctx context.Context, in WriteInput, outbox bool) (*Fact, e
 	}
 	if deduped {
 		// return the existing live fact rather than a phantom new one
-		facts, rerr := s.Recall(ctx, p.in.Namespace, p.in.Key, 1)
+		facts, rerr := s.liveByKeys(ctx, p.in.Namespace, []string{p.in.Key})
 		if rerr == nil && len(facts) == 1 {
 			return &facts[0], nil
 		}
@@ -284,15 +284,14 @@ func (s *Store) write(ctx context.Context, in WriteInput, outbox bool) (*Fact, e
 // transaction never holds a connection across a model call (the same
 // reason links.go embeds before its tx).
 type writePlan struct {
-	in          WriteInput
-	fact        *Fact
-	attrsJSON   string
-	embedded    []byte
-	hash        string
-	taskID      any
-	expires     any
-	auditLabels []string
-	auditFPs    []string
+	in        WriteInput
+	fact      *Fact
+	attrsJSON string
+	embedded  []byte
+	hash      string
+	taskID    any
+	expires   any
+	audit     defenseAudit
 	// expectPrevID pins the exact head revision the plan's content was
 	// computed from ("" = unpinned, plain writes). Entity-stage applies
 	// set it to the target revision they read - live, or the stably
@@ -314,30 +313,21 @@ type writePlan struct {
 // the embedding. The block defense mode fails here, before any
 // transaction opens, exactly as write always has.
 func (s *Store) writePrepare(ctx context.Context, in WriteInput) (*writePlan, error) {
+	return s.writePrepareWithEmbedding(ctx, in, nil)
+}
+
+func (s *Store) writePrepareWithEmbedding(ctx context.Context, in WriteInput, precomputedEmb []byte) (*writePlan, error) {
 	if err := ValidateKey(in.Key); err != nil {
 		return nil, err
 	}
-	// ponytail: body only; scrub attributes when a consumer stores secrets there
-	mode := s.defenseMode(in.Namespace)
-	var auditLabels, auditFPs []string
-	switch mode {
-	case "redact":
-		scrubbed, labels, fps := ScrubAudited(in.Body)
-		in.Body = scrubbed
-		auditLabels, auditFPs = labels, fps
-	case "block":
-		_, labels, fps := ScrubAudited(in.Body)
-		if len(labels) > 0 {
-			// best-effort standalone audit row: a blocked write is still
-			// audited, even though the fact itself is never stored.
-			_ = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-				return s.outboxTx(ctx, tx, "defense", in.Namespace+":"+in.Key, map[string]any{
-					"namespace": in.Namespace, "key": in.Key,
-					"labels": strings.Join(labels, ","), "fingerprints": strings.Join(fps, ","),
-				})
-			})
-			return nil, fmt.Errorf("%w: %v", ErrSensitiveContent, labels)
-		}
+	var audit defenseAudit
+	in.Body, audit = s.defendBody(in.Namespace, in.Body)
+	if audit.blocked {
+		// Blocked writes have no fact transaction for their audit.
+		_ = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+			return s.auditDefenseTx(ctx, tx, in.Namespace, in.Key, audit)
+		})
+		return nil, fmt.Errorf("%w: %v", ErrSensitiveContent, audit.labels)
 	}
 	attrsJSON := "{}"
 	if len(in.Attributes) > 0 {
@@ -354,16 +344,19 @@ func (s *Store) writePrepare(ctx context.Context, in WriteInput) (*writePlan, er
 	if in.Importance > 1 {
 		in.Importance = 1
 	}
-	now := s.now().UTC()
+	// CreatedAt and ValidAt are stamped inside writeTx after Embed finishes
+	// so a slow embedder cannot close a newer revision with invalid_at < valid_at.
 	f := &Fact{
 		ID: newID(), Namespace: in.Namespace, Key: in.Key, Body: in.Body,
-		Attributes: in.Attributes, Author: in.Author, CreatedAt: now,
+		Attributes: in.Attributes, Author: in.Author,
 		Writer: in.Writer, TaskID: in.TaskID, SourceRef: in.SourceRef,
-		Confidence: in.Confidence, ValidAt: now, ExpiresAt: in.ExpiresAt,
+		Confidence: in.Confidence, ExpiresAt: in.ExpiresAt,
 		Importance: in.Importance, FeedbackWeight: 0.5, // matches the column default
 	}
 	var embedded []byte
-	if s.embedder != nil {
+	if len(precomputedEmb) > 0 {
+		embedded = precomputedEmb
+	} else if s.embedder != nil {
 		if vecs, err := s.embedder.Embed(ctx, []string{embedText(in.Key, in.Body)}); err == nil && len(vecs) == 1 {
 			embedded = encodeVector(vecs[0], s.quantize)
 		} else if err != nil {
@@ -381,7 +374,7 @@ func (s *Store) writePrepare(ctx context.Context, in WriteInput) (*writePlan, er
 	if in.ExpiresAt != nil {
 		p.expires = store.TimeToDB(*in.ExpiresAt)
 	}
-	p.auditLabels, p.auditFPs = auditLabels, auditFPs
+	p.audit = audit
 	return p, nil
 }
 
@@ -396,50 +389,47 @@ func (s *Store) writeTx(ctx context.Context, tx *sql.Tx, p *writePlan, outbox bo
 	if err != nil {
 		return false, err
 	}
-	// idempotent: if the current live revision has this exact content,
-	// this is a duplicate concurrent write - do nothing but bump
-	// reinforcements (B3: duplicate content is
-	// independent corroboration, not a no-op).
-	var liveID, liveHash, liveAction string
+	if err := s.lockRevision(ctx, tx, nsID, in.Key); err != nil {
+		return false, err
+	}
+	commitAt := s.now().UTC()
+	// idempotent: if the current live (non-tombstone, non-invalidated,
+	// unexpired) revision has this exact content, this is a duplicate
+	// concurrent write - do nothing but bump reinforcements (B3).
+	var liveID, liveHash, liveAction, previous string
+	var liveInvalid, liveExpires sql.NullString
 	herr := tx.QueryRowContext(ctx, s.db.Rebind(`
-		SELECT id, content_hash, action FROM memories
+		SELECT id, content_hash, action, invalid_at, expiration_date, created_at FROM memories
 		WHERE namespace_id = $1 AND key = $2
-		ORDER BY created_at DESC, id DESC LIMIT 1`), nsID, in.Key).Scan(&liveID, &liveHash, &liveAction)
-	if herr == nil && liveHash == p.hash && liveAction != "tombstone" {
+		ORDER BY created_at DESC, id DESC LIMIT 1`), nsID, in.Key).Scan(
+		&liveID, &liveHash, &liveAction, &liveInvalid, &liveExpires, &previous)
+	if herr == nil && liveHash == p.hash && liveAction != "tombstone" &&
+		(!liveInvalid.Valid || liveInvalid.String == "") &&
+		(!liveExpires.Valid || liveExpires.String == "" || liveExpires.String > store.TimeToDB(commitAt)) {
 		_, err := tx.ExecContext(ctx, s.db.Rebind(
 			`UPDATE memories SET reinforcements = reinforcements + 1 WHERE id = $1`), liveID)
 		return true, err
 	}
-	action, err := s.liveAction(ctx, tx, nsID, in.Key)
-	if err != nil {
-		return false, err
+	if herr != nil && !errors.Is(herr, sql.ErrNoRows) {
+		return false, fmt.Errorf("latest revision: %w", herr)
 	}
+	action := "add"
+	if herr == nil && liveAction != "tombstone" {
+		action = "update"
+	}
+	commitAt = afterRevision(commitAt, previous)
+	now := store.TimeToDB(commitAt)
 	p.fact.Action = action
-	now := store.TimeToDB(p.fact.CreatedAt)
-	// a plan that observed the key ABSENT pins that baseline: any live
-	// head now (created meanwhile - e.g. an entity another writer wrote
-	// and merged) means the plan's create is stale and must be rejected,
-	// not committed over the other writer's revision. The check alone
-	// races a concurrently-committing creator under read-committed, so
-	// creators serialize on a per-key advisory lock before re-checking
-	// (Postgres; sqlite's single connection serializes writers
-	// in-process, so only sequential transactions exist there and the
-	// first check already sees them). Plain unpinned writes creating a
-	// head take the same lock, so both sides of a creation race exclude
-	// each other and the plain outcome is unchanged: the later write
-	// supersedes the earlier one.
+	p.fact.CreatedAt = commitAt
+	if p.fact.ValidAt.IsZero() {
+		p.fact.ValidAt = commitAt
+	}
+	validAt := store.TimeToDB(p.fact.ValidAt)
+	// A plan prepared against an absent key must fail if another writer
+	// created it first. Recheck the live head under the same lock as writes.
 	head, err := s.liveHeadIDTx(ctx, tx, nsID, in.Key)
 	if err != nil {
 		return false, err
-	}
-	if head == "" && s.db.Driver == "postgres" {
-		if _, err := tx.ExecContext(ctx,
-			`SELECT pg_advisory_xact_lock(hashtextextended($1, $2))`, in.Key, nsID); err != nil {
-			return false, fmt.Errorf("lock key head: %w", err)
-		}
-		if head, err = s.liveHeadIDTx(ctx, tx, nsID, in.Key); err != nil {
-			return false, err
-		}
 	}
 	if p.expectAbsent && head != "" {
 		return false, fmt.Errorf("%w: %s (created concurrently as %s)", ErrEntityApplyStaleTarget, in.Key, head)
@@ -480,7 +470,7 @@ func (s *Store) writeTx(ctx context.Context, tx *sql.Tx, p *writePlan, outbox bo
 		                       writer, task_id, source_ref, confidence, valid_at, expiration_date, embedding, content_hash, importance)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`),
 		p.fact.ID, nsID, in.Key, action, in.Body, p.attrsJSON, in.Author, now,
-		in.Writer, p.taskID, in.SourceRef, in.Confidence, now, p.expires, p.embedded, p.hash, in.Importance)
+		in.Writer, p.taskID, in.SourceRef, in.Confidence, validAt, p.expires, p.embedded, p.hash, in.Importance)
 	if err != nil {
 		return false, fmt.Errorf("insert memory: %w", err)
 	}
@@ -495,15 +485,7 @@ func (s *Store) writeTx(ctx context.Context, tx *sql.Tx, p *writePlan, outbox bo
 			return false, err
 		}
 	}
-	if len(p.auditLabels) > 0 {
-		if err := s.outboxTx(ctx, tx, "defense", in.Namespace+":"+in.Key, map[string]any{
-			"namespace": in.Namespace, "key": in.Key,
-			"labels": strings.Join(p.auditLabels, ","), "fingerprints": strings.Join(p.auditFPs, ","),
-		}); err != nil {
-			return false, err
-		}
-	}
-	return false, nil
+	return false, s.auditDefenseTx(ctx, tx, in.Namespace, in.Key, p.audit)
 }
 
 // liveHeadIDTx returns the id of the key's never-invalidated head row
@@ -542,41 +524,52 @@ func (s *Store) liveHeadIDTx(ctx context.Context, tx *sql.Tx, nsID int64, key st
 // quarantined like scanFacts and reported as absent. (nil, false, nil)
 // means no head row at all: the only true-absence case.
 func (s *Store) entityPlanHead(ctx context.Context, ns, key string) (*Fact, bool, error) {
+	f, _, live, err := s.entityPlanHeadWithEmbedding(ctx, ns, key)
+	return f, live, err
+}
+
+func (s *Store) entityPlanHeadWithEmbedding(ctx context.Context, ns, key string) (*Fact, []byte, bool, error) {
 	nsID, ok, err := s.namespaceID(ctx, ns)
 	if err != nil || !ok {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`
-		SELECT `+factCols+`
+		SELECT `+factCols+`, m.embedding
 		FROM memories m
 		WHERE m.namespace_id = $1 AND m.key = $2 AND m.invalid_at IS NULL
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`), nsID, key)
 	if err != nil {
-		return nil, false, fmt.Errorf("entity plan head: %w", err)
+		return nil, nil, false, fmt.Errorf("entity plan head: %w", err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
-		return nil, false, rows.Err()
+		return nil, nil, false, rows.Err()
 	}
-	f, _, serr := scanFactRow(rows, 0)
+	f, extra, serr := scanFactRow(rows, 1)
+	var emb []byte
+	if serr == nil {
+		if b, ok := extra[0].([]byte); ok && len(b) > 0 {
+			emb = append([]byte(nil), b...)
+		}
+	}
 	// Release the reader before quarantine starts a write transaction.
 	// SQLite uses one connection, so keeping rows open would block it.
 	if err := rows.Close(); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if serr != nil {
 		var re *rowError
 		if errors.As(serr, &re) {
 			if qerr := s.quarantineRow(ctx, nsID, re.id, re.raw, re.reason); qerr != nil {
-				return nil, false, qerr
+				return nil, nil, false, qerr
 			}
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return nil, false, serr
+		return nil, nil, false, serr
 	}
 	f.Namespace = ns
 	live := f.Action != "tombstone" && (f.ExpiresAt == nil || f.ExpiresAt.After(s.now()))
-	return f, live, nil
+	return f, emb, live, nil
 }
 
 // preserveEntityAttrs overlays enrichment-derived attrs onto a clone of
@@ -664,22 +657,28 @@ func (s *Store) RecordFeedback(ctx context.Context, ns string, ids []string, rat
 	return err
 }
 
-// liveAction decides add vs update by looking at the latest revision.
-func (s *Store) liveAction(ctx context.Context, tx *sql.Tx, nsID int64, key string) (string, error) {
-	var action string
-	err := tx.QueryRowContext(ctx, s.db.Rebind(
-		`SELECT action FROM memories WHERE namespace_id = $1 AND key = $2
-		 ORDER BY created_at DESC, id DESC LIMIT 1`), nsID, key).Scan(&action)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "add", nil
-	case err != nil:
-		return "", fmt.Errorf("latest revision: %w", err)
-	case action == "tombstone":
-		return "add", nil
-	default:
-		return "update", nil
+// lockRevision serializes writers before they read the latest timestamp,
+// including when no row exists yet. SQLite's ensureNamespace already took
+// the writer lock in this transaction.
+func (s *Store) lockRevision(ctx context.Context, tx *sql.Tx, nsID int64, key string) error {
+	if s.db.Driver == "postgres" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, $2))`, key, nsID); err != nil {
+			return fmt.Errorf("lock key head: %w", err)
+		}
 	}
+	return nil
+}
+
+// New writes must be later than their predecessor even on a coarse clock.
+// Random IDs break ties consistently on imported rows but do not encode
+// insertion order.
+func afterRevision(now time.Time, previous string) time.Time {
+	if previous != "" && store.TimeToDB(now) <= previous {
+		if prev, err := store.TimeFromDB(previous); err == nil {
+			return prev.Add(time.Nanosecond)
+		}
+	}
+	return now
 }
 
 // Forget appends a tombstone. Tombstoning a key that never lived is an
@@ -693,14 +692,19 @@ func (s *Store) Forget(ctx context.Context, ns, key, author string) error {
 		if err != nil {
 			return err
 		}
-		action, err := s.liveAction(ctx, tx, nsID, key)
-		if err != nil {
+		if err := s.lockRevision(ctx, tx, nsID, key); err != nil {
 			return err
 		}
-		if action == "add" { // no live value
+		var action, previous string
+		err = tx.QueryRowContext(ctx, s.db.Rebind(`SELECT action, created_at FROM memories
+			WHERE namespace_id=$1 AND key=$2 ORDER BY created_at DESC, id DESC LIMIT 1`), nsID, key).Scan(&action, &previous)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && action == "tombstone") {
 			return fmt.Errorf("%w: %s %s", ErrNotFound, ns, key)
 		}
-		now := store.TimeToDB(s.now())
+		if err != nil {
+			return fmt.Errorf("latest revision: %w", err)
+		}
+		now := store.TimeToDB(afterRevision(s.now(), previous))
 		if _, err := tx.ExecContext(ctx, s.db.Rebind(`
 			UPDATE memories SET invalid_at = $1
 			WHERE namespace_id = $2 AND key = $3 AND invalid_at IS NULL`),
@@ -738,14 +742,15 @@ const factCols = `m.id, m.key, m.action, m.body, m.attributes, m.author, m.creat
 const latestLiveSQL = `
 SELECT ` + factCols + `
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key LIKE $2 ESCAPE '\'
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
+WHERE m.namespace_id = $1 AND m.key LIKE $2 ESCAPE '\'
+  AND m.action <> 'tombstone'
   AND (m.expiration_date IS NULL OR m.expiration_date > $3)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )
 ORDER BY m.key
 LIMIT $4`
 
@@ -762,14 +767,15 @@ LIMIT $4`
 const latestLiveRangeSQL = `
 SELECT ` + factCols + `
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key >= $5 AND key < $6 AND key LIKE $2 ESCAPE '\'
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.key >= $5 AND m.key < $6 AND m.action <> 'tombstone'
+WHERE m.namespace_id = $1 AND m.key >= $5 AND m.key < $6 AND m.key LIKE $2 ESCAPE '\'
+  AND m.action <> 'tombstone'
   AND (m.expiration_date IS NULL OR m.expiration_date > $3)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )
 ORDER BY m.key
 LIMIT $4`
 
@@ -920,14 +926,15 @@ func (s *Store) queryLiveByKeys(ctx context.Context, ns string, keys []string, r
 	q := `
 SELECT ` + factCols + `
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key IN (` + strings.Join(ph, ",") + `)
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
+WHERE m.namespace_id = $1 AND m.key IN (` + strings.Join(ph, ",") + `)
+  AND m.action <> 'tombstone'
   AND (m.expiration_date IS NULL OR m.expiration_date > $` + fmt.Sprintf("%d", len(keys)+2) + `)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )
 ORDER BY m.key`
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(q), args...)
 	if err != nil {
@@ -1109,12 +1116,14 @@ func (s *Store) ListKeys(ctx context.Context, ns, prefix string) ([]string, erro
 	}
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`
 		SELECT m.key FROM memories m
-		JOIN (
-		    SELECT key, MAX(created_at) AS mc FROM memories
-		    WHERE namespace_id = $1 AND key LIKE $2 ESCAPE '\'
-		    GROUP BY key
-		) latest ON m.key = latest.key AND m.created_at = latest.mc
-		WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
+		WHERE m.namespace_id = $1 AND m.key LIKE $2 ESCAPE '\'
+		  AND m.action <> 'tombstone'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories m2
+		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		        AND m2.created_at >= m.created_at
+		        AND (m2.created_at > m.created_at OR m2.id > m.id)
+		  )
 		ORDER BY m.key`), nsID, likePrefix(prefix))
 	if err != nil {
 		return nil, fmt.Errorf("list keys: %w", err)
@@ -1206,8 +1215,9 @@ SELECT ` + factCols + `
 FROM memories_fts f
 JOIN memories m ON m.rowid = f.rowid
 WHERE memories_fts MATCH $2 AND m.namespace_id = $1 AND m.action <> 'tombstone'
-  AND m.created_at = (SELECT MAX(created_at) FROM memories
-                      WHERE namespace_id = m.namespace_id AND key = m.key)
+  AND m.id = (SELECT m2.id FROM memories m2
+              WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+              ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
   AND (m.expiration_date IS NULL OR m.expiration_date > $4)
 ORDER BY rank
 LIMIT $3`
@@ -1222,8 +1232,9 @@ SELECT ` + factCols + `
 FROM memories m
 WHERE m.body_tsv @@ ` + pgFn + `('english', $2)
   AND m.namespace_id = $1 AND m.action <> 'tombstone'
-  AND m.created_at = (SELECT MAX(created_at) FROM memories
-                      WHERE namespace_id = m.namespace_id AND key = m.key)
+  AND m.id = (SELECT m2.id FROM memories m2
+              WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+              ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
   AND (m.expiration_date IS NULL OR m.expiration_date > $4)
 ORDER BY ts_rank(m.body_tsv, ` + pgFn + `('english', $2)) DESC, m.key ASC
 LIMIT $3`
@@ -1252,7 +1263,8 @@ func (s *Store) SweepRetention(ctx context.Context, retention time.Duration) (in
 			    SELECT 1 FROM memories m2
 			    WHERE m2.namespace_id = memories.namespace_id
 			      AND m2.key = memories.key
-			      AND m2.created_at > memories.created_at)`), cutoff)
+			      AND m2.created_at >= memories.created_at
+			      AND (m2.created_at > memories.created_at OR m2.id > memories.id))`), cutoff)
 		if err != nil {
 			return fmt.Errorf("sweep superseded: %w", err)
 		}
@@ -1264,7 +1276,8 @@ func (s *Store) SweepRetention(ctx context.Context, retention time.Duration) (in
 			    SELECT 1 FROM memories m2
 			    WHERE m2.namespace_id = memories.namespace_id
 			      AND m2.key = memories.key
-			      AND m2.created_at > memories.created_at)`), cutoff)
+			      AND m2.created_at >= memories.created_at
+			      AND (m2.created_at > memories.created_at OR m2.id > memories.id))`), cutoff)
 		if err != nil {
 			return fmt.Errorf("sweep tombstones: %w", err)
 		}

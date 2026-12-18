@@ -64,6 +64,8 @@ func loadMigrations(driver string) ([]migration, error) {
 		if m == nil {
 			m = &migration{Version: ver, Name: rest}
 			byVersion[ver] = m
+		} else if m.Name != rest {
+			return nil, fmt.Errorf("migration %04d used for both %s and %s", ver, m.Name, rest)
 		}
 		if isUp {
 			m.UpSQL = string(raw)
@@ -91,22 +93,40 @@ func (d *DB) ensureMigrationsTable(ctx context.Context) error {
 	return err
 }
 
-func (d *DB) appliedVersions(ctx context.Context) (map[int]string, error) {
-	rows, err := d.QueryContext(ctx, `SELECT version, applied_at FROM schema_migrations`)
+func (d *DB) appliedVersions(ctx context.Context, reconcile bool) (map[int]string, error) {
+	rows, err := d.QueryContext(ctx, `SELECT version, name, applied_at FROM schema_migrations`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	out := map[int]string{}
+	preview := false
 	for rows.Next() {
 		var v int
-		var at string
-		if err := rows.Scan(&v, &at); err != nil {
+		var name, at string
+		if err := rows.Scan(&v, &name, &at); err != nil {
 			return nil, err
+		}
+		// An unreleased outbox build used the same version as work claims.
+		// Match its exact name to preserve retry state and avoid replaying DDL.
+		if v == 29 && name == "outbox_attempts" {
+			v, preview = 31, true
+		}
+		if _, exists := out[v]; exists {
+			return nil, fmt.Errorf("conflicting records for migration %04d", v)
 		}
 		out[v] = at
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if reconcile && preview {
+		if _, err := d.ExecContext(ctx, `UPDATE schema_migrations SET version = 31
+			WHERE version = 29 AND name = 'outbox_attempts'`); err != nil {
+			return nil, fmt.Errorf("renumber preview outbox migration: %w", err)
+		}
+	}
+	return out, nil
 }
 
 // MigrateUp applies all pending migrations in order, each in its own
@@ -119,7 +139,7 @@ func (d *DB) MigrateUp(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	applied, err := d.appliedVersions(ctx)
+	applied, err := d.appliedVersions(ctx, true)
 	if err != nil {
 		return 0, err
 	}
@@ -154,7 +174,7 @@ func (d *DB) MigrateDown(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	applied, err := d.appliedVersions(ctx)
+	applied, err := d.appliedVersions(ctx, true)
 	if err != nil {
 		return 0, err
 	}
@@ -187,7 +207,7 @@ func (d *DB) MigrateStatus(ctx context.Context) ([]MigrationStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	applied, err := d.appliedVersions(ctx)
+	applied, err := d.appliedVersions(ctx, false)
 	if err != nil {
 		return nil, err
 	}

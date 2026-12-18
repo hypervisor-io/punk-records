@@ -118,3 +118,59 @@ func TestBackfillAndReembedUseKeyedInput(t *testing.T) {
 		t.Fatalf("nothing should be missing after reembed, got %d", n)
 	}
 }
+
+func TestLiveVectorRowsUsesReaderPoolAndQuarantinesCorruptRow(t *testing.T) {
+	s, db, _ := newTest(t)
+	if db.Driver != "sqlite" || db.Reader() == db.DB {
+		t.Skip("requires file-backed sqlite with separate reader pool")
+	}
+	ctx := context.Background()
+	fe := &fakeEmbedder{m: map[string][]float32{
+		"good fact": {1, 0, 0},
+		"good":      {1, 0, 0},
+	}}
+	s.SetEmbedder(fe)
+	if _, err := s.Write(ctx, WriteInput{Namespace: "ns", Key: "/good", Body: "good fact"}); err != nil {
+		t.Fatal(err)
+	}
+	var nsID int64
+	if err := db.QueryRowContext(ctx, db.Rebind(`SELECT id FROM namespaces WHERE name = $1`), "ns").Scan(&nsID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO memories (id, namespace_id, key, action, body, attributes, author, created_at)
+		VALUES ('corrupt-vec', $1, '/bad', 'add', 'x', '{not-json', '', '2026-07-06T01:00:00.000000000Z')`),
+		nsID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify liveVectorRows works even while the single writer connection is held
+	// (when no quarantine write is needed).
+	sClean, dbClean, _ := newTest(t)
+	sClean.SetEmbedder(fe)
+	if _, err := sClean.Write(ctx, WriteInput{Namespace: "ns", Key: "/good", Body: "good fact"}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := dbClean.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, _, err := sClean.liveVectorRows(ctx, "ns")
+	_ = tx.Rollback()
+	if err != nil || len(facts) != 1 {
+		t.Fatalf("liveVectorRows under writer tx = %+v err=%v, want 1 fact via reader pool", facts, err)
+	}
+
+	// On the DB with the corrupt row, VectorSearch must succeed and quarantine it.
+	hits, err := s.VectorSearch(ctx, "ns", "good", 5)
+	if err != nil {
+		t.Fatalf("VectorSearch failed on corrupt row: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Key != "/good" {
+		t.Fatalf("VectorSearch = %+v, want only /good", hits)
+	}
+	var qn int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memories_quarantine WHERE namespace_id = ?`, nsID).Scan(&qn); err != nil || qn != 1 {
+		t.Fatalf("quarantine count = %d %v, want 1", qn, err)
+	}
+}

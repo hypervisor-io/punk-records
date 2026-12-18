@@ -40,35 +40,60 @@ func TestAntigravityHookRoundTripsThroughServerContract(t *testing.T) {
 		name             string
 		event            string
 		raw              string
+		wantKeySuffix    string
 		wantBodyContains []string
 	}{
 		{
-			name:  "preInvocationFirstCallIsSessionStart",
-			event: "PreInvocation",
-			raw:   `{"invocationNum":0,"initialNumSteps":0,"conversationId":"conv-agrt-1","workspacePaths":["/home/u/agrtproj"]}`,
+			name:          "sessionStart",
+			event:         "SessionStart",
+			raw:           `{"hookEventName":"SessionStart","conversationId":"conv-agrt-1","cwd":"/home/u/agrtproj","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix: "/start",
 		},
 		{
-			name:             "postToolUse",
+			name:          "sessionStartViaHookEventName",
+			event:         "",
+			raw:           `{"hookEventName":"SessionStart","conversationId":"conv-agrt-1b","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix: "/start",
+		},
+		{
+			name:             "preInvocationUserPromptSubmit",
+			event:            "PreInvocation",
+			raw:              `{"invocationNum":0,"initialNumSteps":0,"lastUserInput":"implement session start hook","conversationId":"conv-agrt-prompt","workspacePaths":["/home/u/agrtproj"]}`,
+			wantBodyContains: []string{"implement session start hook"},
+		},
+		{
+			name:             "postToolUseLegacy",
 			event:            "PostToolUse",
 			raw:              `{"stepIdx":9,"error":"","conversationId":"conv-agrt-2","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix:    "/tool-step9",
 			wantBodyContains: []string{"stepIdx", "9", "AntigravityStep"},
+		},
+		{
+			name:             "postToolUseToolCall",
+			event:            "",
+			raw:              `{"hookEventName":"PostToolUse","toolCall":{"id":"toolu_99","name":"run_command","args":{"CommandLine":"go test"}},"stepIdx":9,"error":"","conversationId":"conv-agrt-2c","cwd":"/home/u/agrtproj","workspacePaths":["/other"]}`,
+			wantKeySuffix:    "/tool-toolu_99",
+			wantBodyContains: []string{"run_command", "go test"},
 		},
 		{
 			name:             "postToolUseWithError",
 			event:            "PostToolUse",
 			raw:              `{"stepIdx":10,"error":"exit status 1: round trip failure","conversationId":"conv-agrt-2b","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix:    "/tool-step10",
 			wantBodyContains: []string{"round trip failure", "AntigravityStep"},
 		},
 		{
 			name:             "stop",
 			event:            "Stop",
 			raw:              `{"executionNum":1,"terminationReason":"model_stop","fullyIdle":true,"conversationId":"conv-agrt-3","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix:    "/stop",
 			wantBodyContains: []string{"model_stop", "fullyIdle=true"},
 		},
 		{
 			name:             "stopWithError",
 			event:            "Stop",
 			raw:              `{"executionNum":2,"terminationReason":"error","error":"round trip system error","fullyIdle":true,"conversationId":"conv-agrt-3b","workspacePaths":["/home/u/agrtproj"]}`,
+			wantKeySuffix:    "/stop",
 			wantBodyContains: []string{"terminationReason=error", "fullyIdle=true", "error=round trip system error"},
 		},
 	}
@@ -80,15 +105,9 @@ func TestAntigravityHookRoundTripsThroughServerContract(t *testing.T) {
 				t.Fatalf("RunFromAntigravity: %v", err)
 			}
 
-			// Re-derive the expected key/namespace from the server's own
-			// agentHookIn semantics by decoding the same fields
-			// translateAntigravity would have produced, via a second,
-			// independent parse of the ORIGINAL native payload (not the
-			// translated bytes, which RunFromAntigravity doesn't expose) -
-			// conversationId/workspacePaths[0] map to session_id/cwd
-			// one-to-one for every case here.
 			var native struct {
 				ConversationID string   `json:"conversationId"`
+				CWD            string   `json:"cwd"`
 				WorkspacePaths []string `json:"workspacePaths"`
 				StepIdx        int      `json:"stepIdx"`
 			}
@@ -96,31 +115,29 @@ func TestAntigravityHookRoundTripsThroughServerContract(t *testing.T) {
 				t.Fatalf("test setup: native payload not decodable: %v", err)
 			}
 			sid := sanitizeID(native.ConversationID)
-			cwd := ""
-			if len(native.WorkspacePaths) > 0 {
+			cwd := native.CWD
+			if cwd == "" && len(native.WorkspacePaths) > 0 {
 				cwd = native.WorkspacePaths[0]
 			}
 			ns := AgentNamespace(cwd)
 
-			var wantKeySuffix string
-			switch tc.event {
-			case "PreInvocation":
-				wantKeySuffix = "/start"
-			case "PostToolUse":
-				wantKeySuffix = "/tool-step" + strconv.Itoa(native.StepIdx)
-			case "Stop":
-				wantKeySuffix = "/stop"
-			default:
-				t.Fatalf("unhandled test event %q", tc.event)
-			}
-			wantKey := "/agent-sessions/" + sid + wantKeySuffix
-
-			facts, err := srv.mem.Recall(context.Background(), ns, wantKey, 1)
-			if err != nil || len(facts) != 1 {
-				t.Fatalf("stored fact not recallable at %s%s: %v %v (stderr: %s)", ns, wantKey, facts, err, errw.String())
-			}
-			if facts[0].Key != wantKey {
-				t.Fatalf("recalled fact key = %q, want %q", facts[0].Key, wantKey)
+			var facts []memory.Fact
+			var err error
+			if tc.wantKeySuffix != "" {
+				wantKey := "/agent-sessions/" + sid + tc.wantKeySuffix
+				facts, err = srv.mem.Recall(context.Background(), ns, wantKey, 1)
+				if err != nil || len(facts) != 1 {
+					t.Fatalf("stored fact not recallable at %s%s: %v %v (stderr: %s)", ns, wantKey, facts, err, errw.String())
+				}
+				if facts[0].Key != wantKey {
+					t.Fatalf("recalled fact key = %q, want %q", facts[0].Key, wantKey)
+				}
+			} else {
+				// PreInvocation -> UserPromptSubmit stores under /agent-sessions/<sid>/prompt-<pid>.
+				facts, err = srv.mem.Recall(context.Background(), ns, "/agent-sessions/"+sid+"/prompt-", 5)
+				if err != nil || len(facts) != 1 {
+					t.Fatalf("stored prompt fact not recallable under %s/agent-sessions/%s/prompt-: %v %v (stderr: %s)", ns, sid, facts, err, errw.String())
+				}
 			}
 			if facts[0].SourceRef != "antigravity" {
 				t.Fatalf("SourceRef = %q, want antigravity", facts[0].SourceRef)
@@ -132,16 +149,14 @@ func TestAntigravityHookRoundTripsThroughServerContract(t *testing.T) {
 			}
 		})
 	}
+	_ = strconv.Itoa(0)
 }
 
-// TestAntigravityHookRoundTripInjectsContextOnFirstInvocation proves the
-// PreInvocation -> context-injection path end to end: a fact seeded
+// TestAntigravityHookRoundTripInjectsContextOnSessionStart proves the
+// SessionStart -> context-injection path end to end: a fact seeded
 // through the real server beforehand must come back inside the driver's
-// injectSteps[0].ephemeralMessage on invocationNum==0, mirroring how
-// TestPiExtensionNodeRoundTripsThroughRealServer/
-// TestOpenCodePluginNodeRoundTripsThroughRealServer prove injection for
-// their own agents.
-func TestAntigravityHookRoundTripInjectsContextOnFirstInvocation(t *testing.T) {
+// injectSteps[0].systemMessage.systemMessage.
+func TestAntigravityHookRoundTripInjectsContextOnSessionStart(t *testing.T) {
 	srv := testServer(t)
 	httpSrv := httptest.NewServer(srv.Router())
 	defer httpSrv.Close()
@@ -159,15 +174,17 @@ func TestAntigravityHookRoundTripInjectsContextOnFirstInvocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const raw = `{"invocationNum":0,"initialNumSteps":0,"conversationId":"conv-agrt-inject","workspacePaths":["` + cwd + `"]}`
+	const raw = `{"hookEventName":"SessionStart","conversationId":"conv-agrt-inject","cwd":"` + cwd + `","workspacePaths":["` + cwd + `"]}`
 	var out, errw bytes.Buffer
-	if err := hookcli.RunFromAntigravity("PreInvocation", strings.NewReader(raw), httpSrv.URL, "", &out, &errw); err != nil {
+	if err := hookcli.RunFromAntigravity("SessionStart", strings.NewReader(raw), httpSrv.URL, "", &out, &errw); err != nil {
 		t.Fatal(err)
 	}
 
 	var result struct {
 		InjectSteps []struct {
-			EphemeralMessage string `json:"ephemeralMessage"`
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
 		} `json:"injectSteps"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
@@ -176,7 +193,7 @@ func TestAntigravityHookRoundTripInjectsContextOnFirstInvocation(t *testing.T) {
 	if len(result.InjectSteps) != 1 {
 		t.Fatalf("expected exactly one injected step, got %d: %s", len(result.InjectSteps), out.String())
 	}
-	if !strings.Contains(result.InjectSteps[0].EphemeralMessage, sentinel) {
-		t.Fatalf("expected injected context to contain the seeded sentinel fact, got: %q", result.InjectSteps[0].EphemeralMessage)
+	if !strings.Contains(result.InjectSteps[0].SystemMessage.SystemMessage, sentinel) {
+		t.Fatalf("expected injected context to contain the seeded sentinel fact, got: %q", result.InjectSteps[0].SystemMessage.SystemMessage)
 	}
 }

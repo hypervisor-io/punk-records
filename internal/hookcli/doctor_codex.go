@@ -160,6 +160,8 @@ func doctorCodex(ctx context.Context, o DoctorOptions) (DoctorReport, error) {
 	switch {
 	case settings == nil:
 		add(DoctorWarn, "messaging", "cannot check messaging: hooks.json missing or unparseable")
+	case len(wiring.inboxEvents) == 0 && o.Messaging:
+		add(DoctorFail, "messaging", "no inbox hooks. Run punk connect codex --messaging")
 	case len(wiring.inboxEvents) == 0:
 		add(DoctorPass, "messaging", "not configured (no punk inbox group in %s); messaging tools check skipped", hooksPath)
 	case !urlOK:

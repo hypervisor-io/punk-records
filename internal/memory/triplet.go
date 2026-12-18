@@ -131,14 +131,15 @@ func (s *Store) embeddingsByKeys(ctx context.Context, ns string, keys []string) 
 	q := `
 SELECT m.key, m.embedding
 FROM memories m
-JOIN (
-    SELECT key, MAX(created_at) AS mc
-    FROM memories
-    WHERE namespace_id = $1 AND key IN (` + strings.Join(ph, ",") + `)
-    GROUP BY key
-) latest ON m.key = latest.key AND m.created_at = latest.mc
-WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
-  AND (m.expiration_date IS NULL OR m.expiration_date > $` + fmt.Sprintf("%d", len(keys)+2) + `)`
+WHERE m.namespace_id = $1 AND m.key IN (` + strings.Join(ph, ",") + `)
+  AND m.action <> 'tombstone'
+  AND (m.expiration_date IS NULL OR m.expiration_date > $` + fmt.Sprintf("%d", len(keys)+2) + `)
+  AND NOT EXISTS (
+      SELECT 1 FROM memories m2
+      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+        AND m2.created_at >= m.created_at
+        AND (m2.created_at > m.created_at OR m2.id > m.id)
+  )`
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(q), args...)
 	if err != nil {
 		return nil, err

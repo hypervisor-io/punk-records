@@ -448,89 +448,63 @@ func translateCodex(raw []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
+// antigravityToolCall is the nested toolCall object Antigravity CLI v1.6.0+
+// sends on PreToolUse and PostToolUse payloads.
+type antigravityToolCall struct {
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
 // antigravityPayload is the subset of Antigravity CLI hook stdin fields
-// this translator reads, sourced directly from antigravity.google/docs/
-// hooks (fetched directly, section by section - "Common Input Fields",
-// "PostToolUse", "PreInvocation", "Stop" - field names are not guessed).
-//
-// Antigravity's complete "Supported Events" list is exactly five events:
-// PreToolUse, PostToolUse, PreInvocation, PostInvocation, Stop - verified
-// exhaustively (every section heading on the hooks doc page was fetched
-// and enumerated, not sampled). NONE of their documented stdin payloads
-// carry a field identifying which event fired - no hook_event_name
-// equivalent anywhere in the schema, unlike Claude Code and Cursor. See
-// this package's translators map (above) and RunFromAntigravity
-// (hookcli.go) for how callers supply the event name externally instead.
+// this translator reads, sourced directly from Antigravity's hooks.md
+// contract (Common Input Fields, SessionStart, PostToolUse, PreInvocation,
+// Stop).
 type antigravityPayload struct {
+	HookEventName  string   `json:"hookEventName"`
 	ConversationID string   `json:"conversationId"`
 	WorkspacePaths []string `json:"workspacePaths"`
+	CWD            string   `json:"cwd"`
+	LastUserInput  string   `json:"lastUserInput"`
 
-	// StepIdx is PostToolUse's own field: "The 0-based index of the
-	// completed step." Its documented stdin schema is exactly stepIdx +
-	// error + the common fields above - no tool name, arguments, or
-	// output of any kind.
-	StepIdx int `json:"stepIdx"`
-	// Error is documented on BOTH PostToolUse ("Optional. The detailed
-	// runtime error message if the tool call failed. Empty if
-	// successful.") and Stop ("Optional. The error message if
-	// termination was caused by a system error.") - the same JSON field
-	// name, decoded from either event's payload into this one struct.
+	// PostToolUse fields: v1.6.0+ supplies toolCall {id, name, args}
+	// alongside stepIdx and error; older payloads carried only stepIdx
+	// and error.
+	ToolCall *antigravityToolCall `json:"toolCall"`
+	StepIdx  int                  `json:"stepIdx"`
+	// Error is documented on BOTH PostToolUse and Stop.
 	Error string `json:"error"`
 
-	// PreInvocation's own field (PostInvocation shares this identical
-	// schema per the docs - "Input Fields (stdin): Same as PreInvocation
-	// input fields" - but PostInvocation is never wired, see
-	// connect_antigravity.go's antigravityFlatEvents doc comment).
-	InvocationNum int `json:"invocationNum"`
+	// PreInvocation fields.
+	InvocationNum   int `json:"invocationNum"`
+	InitialNumSteps int `json:"initialNumSteps"`
 
-	// Stop's own fields (Error above is also Stop's, see its own comment).
+	// Stop fields (Error above is also Stop's).
 	TerminationReason string `json:"terminationReason"`
 	FullyIdle         bool   `json:"fullyIdle"`
 }
 
 // translateAntigravity documents the wired-event mapping this translator
-// implements. event comes from cmdHook's own --event flag (see
-// punkAntigravityHookCommand, connect_antigravity.go), not from raw -
-// Antigravity's payloads never self-identify their event (see
-// antigravityPayload's doc comment). PreToolUse and PostInvocation are
-// deliberately never wired into punk's hooks.json (see
-// connect_antigravity.go's antigravityGroupEvents/antigravityFlatEvents
-// doc comments for why) and so never reach here in production; event
-// arriving as anything other than the three cases below - including
-// "PreToolUse"/"PostInvocation" themselves, an empty string, or a future
-// event name this translator doesn't yet know about - is skipped
-// (ok=false), never an error, matching Normalize's documented contract
-// for "recognized agent, unmapped event".
+// implements. event comes from cmdHook's --event flag when supplied,
+// falling back to the payload's hookEventName field when event is empty
+// (Antigravity CLI v1.6.0+ sends hookEventName in Common Input Fields,
+// while older configs pass --event). PreToolUse and PostInvocation are
+// deliberately never wired into punk's hooks.json; any unrecognized or
+// skipped event returns (nil, false, nil), never an error.
 //
-// antigravity event (via --event) -> claude-shaped hook_event_name
-// PreInvocation (invocationNum==0 only) -> SessionStart
-// PreInvocation (invocationNum!=0)      -> skipped (ok=false)
-// PostToolUse                            -> PostToolUse
-// Stop                                   -> Stop
-//
-// Antigravity has no native "session start" event at all - invocationNum
-// ==0 (the conversation's first model call) is the closest available
-// proxy, and doubles as RunFromAntigravity's stateless gate for
-// once-per-conversation context injection (see hookcli.go): a punk hook
-// invocation is a fresh subprocess every time, with nothing to remember
-// between calls the way pi/OpenCode's long-lived plugin hosts use an
-// in-process Set, so a field Antigravity itself hands back fresh on every
-// call is what makes a "first time only" gate possible here at all.
-//
-// None of Antigravity's documented hook payloads carry prompt text or
-// assistant response text anywhere (re-confirmed field by field against
-// antigravityPayload above): PreInvocation/PostInvocation carry only
-// invocationNum/initialNumSteps, PostToolUse carries only stepIdx/error,
-// Stop carries only executionNum/terminationReason/error/fullyIdle. So
-// unlike Cursor/pi/OpenCode, there is no Claude Code UserPromptSubmit
-// mapping at all: no native Antigravity event exposes what the user
-// actually typed. This is a genuine capability gap in Antigravity's hook
-// system today (as documented at the time this was written), not an
-// oversight here.
+// antigravity event                     -> claude-shaped hook_event_name
+// SessionStart                          -> SessionStart
+// PreInvocation (invocationNum==0 && lastUserInput!="") -> UserPromptSubmit
+// PreInvocation (otherwise)             -> skipped (ok=false)
+// PostToolUse                           -> PostToolUse
+// Stop                                  -> Stop
 func translateAntigravity(event string, raw []byte) ([]byte, bool, error) {
 	var p antigravityPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, false, fmt.Errorf("hookcli: antigravity payload: %w", err)
+	}
+	if event == "" {
+		event = p.HookEventName
 	}
 
 	env := claudeEnvelope{
@@ -540,46 +514,45 @@ func translateAntigravity(event string, raw []byte) ([]byte, bool, error) {
 	}
 
 	switch event {
+	case "SessionStart":
+		env.HookEventName = "SessionStart"
+
 	case "PreInvocation":
-		if p.InvocationNum != 0 {
+		// PreInvocation fires before every model call in a turn. Capture
+		// lastUserInput once per turn on invocationNum == 0 with a
+		// deterministic per-turn prompt_id so tool-call follow-up rounds
+		// (invocationNum > 0) never re-capture the same prompt.
+		if p.InvocationNum != 0 || p.LastUserInput == "" {
 			return nil, false, nil
 		}
-		env.HookEventName = "SessionStart"
+		env.HookEventName = "UserPromptSubmit"
+		env.Prompt = p.LastUserInput
+		env.PromptID = promptIDFallback(p.ConversationID+"\x00"+strconv.Itoa(p.InitialNumSteps), p.LastUserInput)
 
 	case "PostToolUse":
 		env.HookEventName = "PostToolUse"
-		// No tool name is documented anywhere in PostToolUse's stdin
-		// fields (see antigravityPayload's own doc comment: just stepIdx
-		// + error + the common fields), so this is a synthesized,
-		// self-describing placeholder rather than a real tool name -
-		// there is no way to tell from the payload which actual tool
-		// (bash, edit, ...) completed.
-		env.ToolName = "AntigravityStep"
-		// stepIdx is documented only as "the 0-based index of the
-		// completed step" - not explicitly documented as unique or
-		// collision-free across a conversation, just assumed so here
-		// (a "step index" strongly implies a monotonically increasing
-		// per-conversation counter, but that is an inference, not a
-		// stated guarantee). It becomes the synthesized tool_use_id,
-		// scoped within this conversation's own /agent-sessions/<sid>/
-		// subtree (already keyed by conversationId - no extra prefix
-		// needed here) and is also carried into tool_input so the stored
-		// fact has some content beyond a bare error string. If stepIdx is
-		// ever reused within one conversation (e.g. a retried step
-		// reusing the same index), two distinct tool calls collapse onto
-		// the same /agent-sessions/<sid>/tool-step<N> key and one capture
-		// silently overwrites the other rather than erroring - the same
-		// accepted tradeoff fileEditToolUseID and promptIDFallback
-		// already make elsewhere in this file for their own synthesized
-		// ids.
-		env.ToolUseID = fmt.Sprintf("step%d", p.StepIdx)
-		input, err := json.Marshal(struct {
-			StepIdx int `json:"stepIdx"`
-		}{StepIdx: p.StepIdx})
-		if err != nil {
-			return nil, false, fmt.Errorf("hookcli: encode antigravity PostToolUse tool_input: %w", err)
+		if p.ToolCall != nil {
+			env.ToolName = p.ToolCall.Name
+			env.ToolUseID = p.ToolCall.ID
+			if trimmed := strings.TrimSpace(string(p.ToolCall.Args)); trimmed != "" && trimmed != "null" {
+				env.ToolInput = p.ToolCall.Args
+			}
 		}
-		env.ToolInput = input
+		if env.ToolName == "" {
+			env.ToolName = "AntigravityStep"
+		}
+		if env.ToolUseID == "" {
+			env.ToolUseID = fmt.Sprintf("step%d", p.StepIdx)
+		}
+		if len(env.ToolInput) == 0 {
+			input, err := json.Marshal(struct {
+				StepIdx int `json:"stepIdx"`
+			}{StepIdx: p.StepIdx})
+			if err != nil {
+				return nil, false, fmt.Errorf("hookcli: encode antigravity PostToolUse tool_input: %w", err)
+			}
+			env.ToolInput = input
+		}
 		if p.Error != "" {
 			resp, err := json.Marshal(p.Error)
 			if err != nil {
@@ -590,16 +563,6 @@ func translateAntigravity(event string, raw []byte) ([]byte, bool, error) {
 
 	case "Stop":
 		env.HookEventName = "Stop"
-		// terminationReason ("model_stop"|"max_steps_exceeded"|"error"|...),
-		// fullyIdle, and error (documented on Stop as "Optional. The error
-		// message if termination was caused by a system error.", the same
-		// stdin field PostToolUse also carries - see antigravityPayload's
-		// Error field comment) are the only content Stop's payload
-		// carries - no assistant message text exists here either (see
-		// this function's own doc comment) - so, mirroring Cursor's
-		// stop/sessionEnd and pi's agent_settled fallbacks, all of it is
-		// packed into last_assistant_message so the terminal fact is
-		// never empty.
 		env.LastAssistantMessage = "terminationReason=" + p.TerminationReason + " fullyIdle=" + strconv.FormatBool(p.FullyIdle)
 		if p.Error != "" {
 			env.LastAssistantMessage += " error=" + p.Error
@@ -616,16 +579,12 @@ func translateAntigravity(event string, raw []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
-// antigravityCWD resolves a single cwd string for the envelope: the first
-// entry of workspacePaths, the one cwd-shaped field every Antigravity hook
-// payload documents ("Absolute directory paths representing the user's
-// mounted workspaces" - Common Input Fields). Unlike Cursor's
-// cursorCWD, no event-specific single-cwd field exists anywhere in
-// Antigravity's schema to prefer over it. Picking the first of possibly
-// several mounted workspace roots is the same "pick one, coarse grouping
-// is fine" tradeoff cursorCWD and AgentNamespace's cwd already make
-// server-side.
+// antigravityCWD resolves a single cwd string for the envelope: the
+// Common Input Field cwd when present, falling back to workspacePaths[0].
 func antigravityCWD(p antigravityPayload) string {
+	if p.CWD != "" {
+		return p.CWD
+	}
 	if len(p.WorkspacePaths) > 0 {
 		return p.WorkspacePaths[0]
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -68,6 +69,7 @@ func authzBoundaryServer(t *testing.T, enforce bool) *authzBoundaryRig {
 	}
 	rig.s = New(testLogger(), Deps{Memory: rig.mem, Keys: keys, Bus: rig.bus, Region: rig.region})
 	rig.s.version = "vtest"
+	t.Cleanup(rig.s.Close)
 	if enforce {
 		ctx := context.Background()
 		token, err := keys.Create(ctx, "alice-key", "alice")
@@ -230,6 +232,8 @@ func TestAuthzBoundaryBrainSnapshotFiltered(t *testing.T) {
 	for _, n := range snap.Namespaces {
 		names = append(names, n.Name)
 	}
+	// The snapshot is ordered by last activity, which can cross a second boundary.
+	sort.Strings(names)
 	if len(names) != 2 || names[0] != "ns-a" || names[1] != "ns-c" {
 		t.Fatalf("post-grant snapshot = %v, want [ns-a ns-c]", names)
 	}
@@ -920,5 +924,119 @@ func TestAuthzBoundaryTaskBoardWaitKeyRevocation(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("board request never answered")
+	}
+}
+
+func TestAuthzBoundaryTaskSubmitRequiresSourceGrants(t *testing.T) {
+	s, keys, az := inventoryServer(t, true)
+	ctx := context.Background()
+	zeroTok, err := keys.Create(ctx, "zero-key", "zero")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceTok, err := keys.Create(ctx, "alice-key", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := az.Grant(ctx, "alice", "ns-a", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	if err := az.Grant(ctx, "alice", "ns-a", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	roTok, err := keys.Create(ctx, "ro-key", "ro-subj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := az.Grant(ctx, "ro-subj", "ns-ro", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	woTok, err := keys.Create(ctx, "wo-key", "wo-subj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := az.Grant(ctx, "wo-subj", "ns-wo", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(tok, method, path, body string) int {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Zero-grant subject cannot submit tasks targeting victim-ns.
+	if code := call(zeroTok, http.MethodPost, "/v1/tasks", `{"source":"victim-ns","kind":"investigate"}`); code != http.StatusForbidden {
+		t.Fatalf("zero-grant POST /v1/tasks = %d, want 403", code)
+	}
+	if code := call(zeroTok, http.MethodPost, "/v1/intake/webhook", `{"source":"victim-ns","external_ref":"e1","kind":"investigate"}`); code != http.StatusForbidden {
+		t.Fatalf("zero-grant POST /v1/intake/webhook = %d, want 403", code)
+	}
+	// Read-only or write-only subjects are rejected (runtime reads and writes source).
+	if code := call(roTok, http.MethodPost, "/v1/tasks", `{"source":"ns-ro"}`); code != http.StatusForbidden {
+		t.Fatalf("read-only POST /v1/tasks = %d, want 403", code)
+	}
+	if code := call(woTok, http.MethodPost, "/v1/intake/webhook", `{"source":"ns-wo","external_ref":"e2"}`); code != http.StatusForbidden {
+		t.Fatalf("write-only POST /v1/intake/webhook = %d, want 403", code)
+	}
+	// Alice holds read+write on ns-a: ns-a succeeds, victim-ns denied.
+	if code := call(aliceTok, http.MethodPost, "/v1/tasks", `{"source":"ns-a","kind":"investigate"}`); code != http.StatusCreated {
+		t.Fatalf("alice POST /v1/tasks ns-a = %d, want 201", code)
+	}
+	if code := call(aliceTok, http.MethodPost, "/v1/intake/webhook", `{"source":"ns-a","external_ref":"e3","kind":"investigate"}`); code != http.StatusAccepted {
+		t.Fatalf("alice POST /v1/intake/webhook ns-a = %d, want 202", code)
+	}
+	if code := call(aliceTok, http.MethodPost, "/v1/tasks", `{"source":"victim-ns","kind":"investigate"}`); code != http.StatusForbidden {
+		t.Fatalf("alice POST /v1/tasks victim-ns = %d, want 403", code)
+	}
+
+	// Enforcement off keeps legacy unauth/bootstrap compatibility.
+	sOff, _, _ := inventoryServer(t, false)
+	rec := do(t, sOff, http.MethodPost, "/v1/tasks", `{"source":"victim-ns","kind":"investigate"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("off-mode POST /v1/tasks = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, sOff, http.MethodPost, "/v1/intake/webhook", `{"source":"victim-ns","external_ref":"e4","kind":"investigate"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("off-mode POST /v1/intake/webhook = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAuthzBoundaryMemoryEventsKeepaliveClosesOnRevocation(t *testing.T) {
+	old := memoryKeepalive
+	memoryKeepalive = 30 * time.Millisecond
+	t.Cleanup(func() { memoryKeepalive = old })
+
+	for _, cred := range []bool{false, true} {
+		name := "grant"
+		if cred {
+			name = "credential"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := authzBoundaryServer(t, true)
+			ctx := context.Background()
+			if _, err := g.keys.Create(ctx, "other-key", "bob"); err != nil {
+				t.Fatal(err)
+			}
+			h := g.openStream(t, "/v1/namespaces/ns-a/events")
+			time.Sleep(100 * time.Millisecond)
+
+			if cred {
+				if err := g.keys.Revoke(ctx, "alice-key"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := g.az.Revoke(ctx, "alice", "ns-a", authz.OpRead); err != nil {
+				t.Fatal(err)
+			}
+
+			f, closed := h.closedWithin(3 * time.Second)
+			if !closed || f.err != io.EOF {
+				t.Fatalf("idle memory events stream not closed after %s revocation: closed=%v frame=%+v", name, closed, f)
+			}
+		})
 	}
 }

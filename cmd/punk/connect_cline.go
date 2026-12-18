@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -20,6 +21,7 @@ func cmdConnectCline(args []string) error {
 	messaging := fs.Bool("messaging", false, "inject agent inbox on TaskStart/UserPromptSubmit; no idle wake")
 	ns := fs.String("ns", "", "pin hook namespace; default derived from workspace")
 	noMCP := fs.Bool("no-mcp", false, "install only file hooks")
+	verify := fs.Bool("verify", false, "probe MCP and require messaging tools when requested")
 	force := fs.Bool("force", false, "replace a foreign MCP punk entry; never overwrites user hook files")
 	keyEnv := fs.String("api-key-env", "", "MCP Authorization env name, written as ${env:NAME}")
 	agent := fs.String("agent", defaultAgentName(), "MCP identity; inbox address remains cline:<taskId>")
@@ -70,6 +72,11 @@ func cmdConnectCline(args []string) error {
 		fmt.Printf("punk: Cline MCP entry in %s (%s)\n", path, changedWord(changed))
 		if key != "" && *keyEnv == "" {
 			fmt.Printf("punk: API key stored in %s; keep file private\n", path)
+		}
+	}
+	if *verify {
+		if err := printConnectVerify(context.Background(), server, key, *keyEnv, verifyOptions{client: "cline", hooksPath: dir, hookNS: pin, project: *project, noMCP: *noMCP, messaging: *messaging}); err != nil {
+			return err
 		}
 	}
 	if !*noSkill {

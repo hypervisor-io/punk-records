@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
 	"time"
 )
 
@@ -66,11 +65,40 @@ func (t *PriceTable) Stale(now time.Time, maxAge time.Duration) bool {
 // wins; a table always ends with "*" so ok=false means an empty table.
 func (t *PriceTable) Rate(model string, promptTokens, completionTokens int) (int64, bool) {
 	for _, m := range t.Models {
-		if ok, _ := path.Match(m.Match, model); ok {
+		if wildcardMatch(m.Match, model) {
 			in := int64(promptTokens) * m.InputPerMTokUSD / 1_000_000
 			out := int64(completionTokens) * m.OutputPerMTok / 1_000_000
 			return in + out, true
 		}
 	}
 	return 0, false
+}
+
+// wildcardMatch matches pattern against s where '*' matches any rune
+// sequence (including '/') and '?' matches any single rune.
+func wildcardMatch(pattern, s string) bool {
+	p, str := []rune(pattern), []rune(s)
+	pi, si := 0, 0
+	star, match := -1, 0
+	for si < len(str) {
+		switch {
+		case pi < len(p) && (p[pi] == '?' || p[pi] == str[si]):
+			pi++
+			si++
+		case pi < len(p) && p[pi] == '*':
+			star = pi
+			match = si
+			pi++
+		case star != -1:
+			pi = star + 1
+			match++
+			si = match
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }

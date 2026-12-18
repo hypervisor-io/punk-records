@@ -195,3 +195,29 @@ func TestStateNeverHoldsSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestReserveAttemptClampsBackwardClockStep(t *testing.T) {
+	dir := t.TempDir()
+	st, err := loadWakeState(dir, testIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now().Add(-10 * time.Second)
+	t2 := t1.Add(-5 * time.Second) // simulated NTP backward step
+	if err := reserveAttempt(dir, st, t1); err != nil {
+		t.Fatalf("reserve t1: %v", err)
+	}
+	if err := reserveAttempt(dir, st, t2); err != nil {
+		t.Fatalf("reserve t2: %v", err)
+	}
+	if len(st.Attempts) != 2 || st.Attempts[1] != t1.UnixNano() {
+		t.Fatalf("expected second attempt clamped to %d, got %v", t1.UnixNano(), st.Attempts)
+	}
+	reloaded, err := loadWakeState(dir, testIdentity)
+	if err != nil {
+		t.Fatalf("loadWakeState failed after clock step-back: %v", err)
+	}
+	if len(reloaded.Attempts) != 2 || reloaded.Attempts[1] < reloaded.Attempts[0] {
+		t.Fatalf("reloaded attempts = %v", reloaded.Attempts)
+	}
+}

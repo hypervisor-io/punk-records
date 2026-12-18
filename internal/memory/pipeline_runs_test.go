@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hypervisor-io/punk-records/internal/store"
 )
 
 // errExtractor fails entity extraction with a fixed error.
@@ -508,5 +510,45 @@ func TestPipelineClaimSkipsGoneKey(t *testing.T) {
 	runs, err := s.ListPipelineRuns(ctx, "ns", "", "", 0)
 	if err != nil || len(runs) != 0 {
 		t.Fatalf("runs = %v, %v; want none", runs, err)
+	}
+}
+
+func TestSweepPipelineRunsBatchedPreservesNonTerminal(t *testing.T) {
+	s, db, clk := newTest(t)
+	ctx := t.Context()
+	now := clk.Now()
+
+	oldFinished := store.TimeToDB(now.Add(-10 * 24 * time.Hour))
+	recentFinished := store.TimeToDB(now.Add(-2 * 24 * time.Hour))
+	created := store.TimeToDB(now.Add(-12 * 24 * time.Hour))
+
+	if _, err := db.ExecContext(ctx, db.Rebind(`
+		INSERT INTO memory_pipeline_runs
+			(namespace, stage, stage_version, source_key, source_revision, status, created_at, finished_at) VALUES
+		('ns', 'embed_link', 1, '/t1', 'r1', 'succeeded', $1, $2),
+		('ns', 'embed_link', 1, '/t2', 'r2', 'failed', $1, $2),
+		('ns', 'embed_link', 1, '/t3', 'r3', 'superseded', $1, $2),
+		('ns', 'entities', 1, '/t4', 'r4', 'succeeded', $1, $2),
+		('ns', 'entities', 1, '/t5', 'r5', 'failed', $1, $2),
+		('ns', 'embed_link', 1, '/recent', 'r6', 'succeeded', $1, $3),
+		('ns', 'embed_link', 1, '/pending', 'r7', 'pending', $1, NULL),
+		('ns', 'embed_link', 1, '/running', 'r8', 'running', $1, NULL)`),
+		created, oldFinished, recentFinished); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := s.SweepPipelineRuns(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("SweepPipelineRuns(0) = %d %v, want 0", n, err)
+	}
+	n, err := s.sweepPipelineRuns(ctx, 7*24*time.Hour, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 {
+		t.Fatalf("swept = %d, want 5", n)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM memory_pipeline_runs`).Scan(&remaining); err != nil || remaining != 3 {
+		t.Fatalf("remaining pipeline runs = %d %v, want 3 (recent, pending, running)", remaining, err)
 	}
 }

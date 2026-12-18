@@ -43,7 +43,7 @@ func TestTaskStateTerminal(t *testing.T) {
 
 func msgEvent(t *testing.T, seq int64, id, text string) task.Event {
 	t.Helper()
-	b, err := EncodeMessage(Message{MessageID: id, Role: RoleUser, Parts: []Part{{Kind: KindTextPart, Text: text}}})
+	b, err := json.Marshal(Message{Kind: KindMessage, MessageID: id, Role: RoleUser, Parts: []Part{{Kind: KindTextPart, Text: text}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,20 +199,6 @@ func TestMessageText(t *testing.T) {
 	}
 	if got := (Message{}).Text(); got != "" {
 		t.Fatalf("empty Text() = %q", got)
-	}
-}
-
-func TestEncodeMessageNormalizesKind(t *testing.T) {
-	b, err := EncodeMessage(Message{MessageID: "m", Kind: "wrong"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var back Message
-	if err := json.Unmarshal(b, &back); err != nil {
-		t.Fatal(err)
-	}
-	if back.Kind != KindMessage || back.MessageID != "m" {
-		t.Fatalf("round trip: %+v", back)
 	}
 }
 

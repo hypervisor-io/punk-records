@@ -134,10 +134,3 @@ func itoa(n int64) string {
 	}
 	return string(b[i:])
 }
-
-// EncodeMessage serializes an A2A message for storage as a ledger event
-// payload. Kind is normalized so round-tripped history is spec-shaped.
-func EncodeMessage(m Message) ([]byte, error) {
-	m.Kind = KindMessage
-	return json.Marshal(m)
-}

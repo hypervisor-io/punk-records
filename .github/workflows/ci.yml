@@ -21,6 +21,12 @@ jobs:
           node-version: '24'
       - name: Build
         run: make build
+      - name: Operator console and brain tests
+        run: make test-ui
+      - name: Console browser smoke test
+        run: node scripts/console-smoke.mjs
+      - name: Check local and central Compose profiles
+        run: sh deploy/test-compose.sh
       - name: Test
         # The full SQLite memory race suite exceeds Go's default 10m package
         # timeout (about 13m in acceptance). Keep every check with a 20m budget.

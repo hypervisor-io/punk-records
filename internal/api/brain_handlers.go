@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/hypervisor-io/punk-records/internal/authz"
 	"github.com/hypervisor-io/punk-records/internal/memory"
 	"github.com/hypervisor-io/punk-records/internal/region"
+	"github.com/hypervisor-io/punk-records/internal/store"
 )
 
 // brainNamespace is one region of the brain view: a namespace with the
@@ -39,18 +41,181 @@ type brainSnapshot struct {
 // namespace; the page seeds its glow from it.
 const brainActivityWindow = 5 * time.Minute
 
+func (s *Server) snapshotDB() *store.DB {
+	if s.db != nil {
+		return s.db
+	}
+	if s.region != nil {
+		return s.region.DB()
+	}
+	return nil
+}
+
 func (s *Server) buildBrainSnapshot(ctx context.Context, subject string) (brainSnapshot, error) {
+	snap, err := s.brainSnap.get(ctx, s.computeBrainSnapshot)
+	if err != nil {
+		return brainSnapshot{}, err
+	}
+	// A02: aggregate surface. Every region is checked separately against the
+	// verified subject's read grants; unreadable regions are omitted rather than
+	// cached per-subject or denied wholesale.
+	filtered := brainSnapshot{
+		Version:    snap.Version,
+		Now:        snap.Now,
+		Namespaces: make([]brainNamespace, 0, len(snap.Namespaces)),
+	}
+	for _, n := range snap.Namespaces {
+		if !s.allowNS(ctx, subject, n.Name, authz.OpRead) {
+			continue
+		}
+		filtered.Namespaces = append(filtered.Namespaces, n)
+	}
+	return filtered, nil
+}
+
+func (s *Server) computeBrainSnapshot(ctx context.Context) (brainSnapshot, error) {
 	now := time.Now().UTC()
+	snap := brainSnapshot{Version: s.version, Now: now.Format(time.RFC3339), Namespaces: []brainNamespace{}}
+	db := s.snapshotDB()
+	if db == nil {
+		return s.computeBrainSnapshotFallback(ctx, now)
+	}
+	reader := db.Reader()
+
+	// 1. Namespaces + write activity (5m window and unwindowed last write) in one grouped query.
+	actRows, err := reader.QueryContext(ctx, db.Rebind(`
+		SELECT n.name,
+		       COALESCE(SUM(CASE WHEN m.created_at > $1 THEN 1 ELSE 0 END), 0) AS writes_5m,
+		       MAX(m.created_at) AS last_write
+		FROM namespaces n
+		LEFT JOIN memories m ON m.namespace_id = n.id
+		GROUP BY n.name
+		ORDER BY n.name`),
+		store.TimeToDB(now.Add(-brainActivityWindow)))
+	if err != nil {
+		return snap, err
+	}
+	defer actRows.Close()
+	byNS := map[string]*brainNamespace{}
+	order := []string{}
+	for actRows.Next() {
+		var name string
+		var writes5m int
+		var last sql.NullString
+		if err := actRows.Scan(&name, &writes5m, &last); err != nil {
+			return snap, err
+		}
+		n := &brainNamespace{
+			Name:     name,
+			Writes5m: writes5m,
+			Members:  []region.Member{},
+			Claims:   []region.Claim{},
+		}
+		if last.Valid && last.String != "" {
+			if t, err := store.TimeFromDB(last.String); err == nil && !t.IsZero() {
+				n.LastWriteAt = t.UTC().Format(time.RFC3339)
+			}
+		}
+		byNS[name] = n
+		order = append(order, name)
+	}
+	if err := actRows.Err(); err != nil {
+		return snap, err
+	}
+
+	// 2. Live fact / observation / mental-model counts across all namespaces in one grouped query.
+	profRows, err := reader.QueryContext(ctx, db.Rebind(`
+		SELECT n.name,
+		       COUNT(*) AS facts,
+		       COALESCE(SUM(CASE WHEN m.key LIKE '/observations/%' THEN 1 ELSE 0 END), 0) AS observations,
+		       COALESCE(SUM(CASE WHEN m.key LIKE '/mental-models/%' THEN 1 ELSE 0 END), 0) AS models
+		FROM memories m
+		JOIN namespaces n ON n.id = m.namespace_id
+		JOIN (
+		    SELECT namespace_id, key, MAX(created_at) AS mc
+		    FROM memories
+		    GROUP BY namespace_id, key
+		) latest ON latest.namespace_id = m.namespace_id
+		        AND latest.key = m.key
+		        AND latest.mc = m.created_at
+		WHERE m.action <> 'tombstone'
+		  AND (m.expiration_date IS NULL OR m.expiration_date > $1)
+		GROUP BY n.name`),
+		store.TimeToDB(now))
+	if err != nil {
+		return snap, err
+	}
+	defer profRows.Close()
+	for profRows.Next() {
+		var name string
+		var facts, obs, models int
+		if err := profRows.Scan(&name, &facts, &obs, &models); err != nil {
+			return snap, err
+		}
+		if n := byNS[name]; n != nil {
+			n.Facts, n.Observations, n.Models = facts, obs, models
+		}
+	}
+	if err := profRows.Err(); err != nil {
+		return snap, err
+	}
+
+	// 3. Task state counts across all namespaces in one grouped query (reusing overview.go's helper).
+	if states, err := s.mem.NamespaceTaskStates(ctx); err == nil {
+		for name, st := range states {
+			if n := byNS[name]; n != nil {
+				n.Tasks = memory.TaskCounts{
+					Total:   st.Total(),
+					Done:    st.Done,
+					Blocked: st.Blocked,
+					Pending: st.Total() - st.Done - st.Blocked,
+				}
+			}
+		}
+	}
+
+	// 4 & 5. Region members and live work claims across all namespaces in two grouped queries.
+	if s.region != nil {
+		if mRows, err := reader.QueryContext(ctx,
+			`SELECT namespace, agent, role, joined_at, COALESCE(last_seen_at, '') FROM region_members ORDER BY namespace, agent`); err == nil {
+			for mRows.Next() {
+				var m region.Member
+				if scanErr := mRows.Scan(&m.Namespace, &m.Agent, &m.Role, &m.JoinedAt, &m.LastSeenAt); scanErr == nil {
+					if n := byNS[m.Namespace]; n != nil {
+						n.Members = append(n.Members, m)
+					}
+				}
+			}
+			_ = mRows.Close()
+		}
+		if cRows, err := reader.QueryContext(ctx, db.Rebind(
+			`SELECT namespace, key, holder, claimed_at, expires_at FROM work_claims WHERE released_at IS NULL AND expires_at > $1 ORDER BY namespace, key`),
+			store.TimeToDB(now)); err == nil {
+			for cRows.Next() {
+				var c region.Claim
+				if scanErr := cRows.Scan(&c.Namespace, &c.Key, &c.Holder, &c.ClaimedAt, &c.ExpiresAt); scanErr == nil {
+					if n := byNS[c.Namespace]; n != nil {
+						n.Claims = append(n.Claims, c)
+					}
+				}
+			}
+			_ = cRows.Close()
+		}
+	}
+
+	for _, name := range order {
+		snap.Namespaces = append(snap.Namespaces, *byNS[name])
+	}
+	sortBrainNamespaces(snap.Namespaces)
+	return snap, nil
+}
+
+func (s *Server) computeBrainSnapshotFallback(ctx context.Context, now time.Time) (brainSnapshot, error) {
 	snap := brainSnapshot{Version: s.version, Now: now.Format(time.RFC3339), Namespaces: []brainNamespace{}}
 	names, err := s.mem.Namespaces(ctx)
 	if err != nil {
 		return snap, err
 	}
-	// A02: aggregate surface. Every region is checked separately
-	// against the verified subject's read grants; unreadable regions
-	// are omitted rather than denied wholesale. Without an authorizer
-	// the list passes through unchanged.
-	names = s.readableNamespaces(ctx, subject, names)
 	for _, name := range names {
 		n := brainNamespace{Name: name, Members: []region.Member{}, Claims: []region.Claim{}}
 		if p, err := s.mem.Profile(ctx, name); err == nil && p != nil {
@@ -59,9 +224,6 @@ func (s *Server) buildBrainSnapshot(ctx context.Context, subject string) (brainS
 		if writes, last, err := s.mem.WriteActivity(ctx, name, now.Add(-brainActivityWindow)); err == nil {
 			n.Writes5m = writes
 			if last.IsZero() {
-				// The windowed call only sees rows newer than since; a
-				// namespace idle longer than the window still has a last
-				// write, so fetch it unwindowed.
 				_, last, _ = s.mem.WriteActivity(ctx, name, time.Time{})
 			}
 			if !last.IsZero() {
@@ -81,14 +243,18 @@ func (s *Server) buildBrainSnapshot(ctx context.Context, subject string) (brainS
 		}
 		snap.Namespaces = append(snap.Namespaces, n)
 	}
-	sort.SliceStable(snap.Namespaces, func(i, j int) bool {
-		a, b := snap.Namespaces[i], snap.Namespaces[j]
+	sortBrainNamespaces(snap.Namespaces)
+	return snap, nil
+}
+
+func sortBrainNamespaces(nss []brainNamespace) {
+	sort.SliceStable(nss, func(i, j int) bool {
+		a, b := nss[i], nss[j]
 		if a.LastWriteAt != b.LastWriteAt {
 			return a.LastWriteAt > b.LastWriteAt // RFC3339 sorts lexically; "" (never) sinks
 		}
 		return a.Name < b.Name
 	})
-	return snap, nil
 }
 
 func (s *Server) handleBrainSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +294,13 @@ func splitBusKey(key string) (string, string) {
 var brainKeepalive = 15 * time.Second
 
 func (s *Server) handleBrainEvents(w http.ResponseWriter, r *http.Request) {
+	slots, ok := s.acquireStream(r, "", "brain-events")
+	if !ok {
+		writeRateLimited(w, "too many concurrent streams")
+		return
+	}
+	defer s.releaseStream(slots)
+
 	if s.bus == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "event bus not wired"})
 		return

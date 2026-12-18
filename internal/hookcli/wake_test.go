@@ -866,3 +866,90 @@ func TestWakeListenerStatusAndGuidance(t *testing.T) {
 		t.Fatalf("requested+unavailable guidance %q", g)
 	}
 }
+
+// Regression test: failed replacement spawn must not remove gen/<oldGen>/worker.lock
+// before the replacement succeeds, so rollback + subsequent ensure keeps seeing
+// the running worker's lock and does not double-spawn.
+func TestWakeEnsureSpawnFailurePreservesOldWorkerLock(t *testing.T) {
+	wakeTestEnv(t)
+	claudeSocketFixture(t)
+	rec := &spawnRecorder{}
+	rec.install(t)
+
+	wakeRunErr(t, wakeOpts("claude-code", wakeActionEnsure, "ns-a"), wakeStdin("sess-1", "/work/x"))
+	_, first := rec.last(t)
+	dir := wakeSessionDir("claude-code", "sess-1")
+	oldLockPath := filepath.Join(wakeGenerationDir(dir, first.Generation), wakeWorkerLock)
+	unlock, err := lockInboxFile(oldLockPath, wakeLockTimeout)
+	if err != nil {
+		t.Fatalf("lock old worker: %v", err)
+	}
+	defer unlock()
+
+	// Age the PID beyond grace window so ONLY worker.lock proves the old worker runs.
+	wakeRewriteListener(t, dir, func(r *wakeListenerRecord) {
+		r.PID = 1 << 22
+		r.StartedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	})
+
+	rec.fail = errWakeUnsupportedForTest
+	log := wakeRunErr(t, wakeOpts("claude-code", wakeActionEnsure, "ns-b"), wakeStdin("sess-1", "/work/x"))
+	if !strings.Contains(log, "previous listener kept") {
+		t.Fatalf("expected rollback keeping previous listener, got %q", log)
+	}
+	if _, err := os.Stat(oldLockPath); err != nil {
+		t.Fatalf("old worker.lock was deleted on failed replacement: %v", err)
+	}
+	if !wakeWorkerLockHeld(wakeGenerationDir(dir, first.Generation)) {
+		t.Fatal("old worker lock no longer detected as held after rollback")
+	}
+
+	// Next ensure on ns-a must dedup cleanly (no double-spawn).
+	rec.fail = nil
+	wakeRunErr(t, wakeOpts("claude-code", wakeActionEnsure, "ns-a"), wakeStdin("sess-1", "/work/x"))
+	if rec.calls() != 1 {
+		t.Fatalf("expected dedup against preserved worker.lock, got %d spawns", rec.calls())
+	}
+}
+
+// Regression test (TOCTOU): wakeStop must read listener.json under wakeLockFile
+// so a concurrent ensure that updates listener.json to a different endpoint
+// cannot be bypassed by a stale pre-lock read.
+func TestWakeStopChecksIdentityUnderLifecycleLock(t *testing.T) {
+	wakeTestEnv(t)
+	socketA, _ := claudeSocketFixture(t)
+	rec := &spawnRecorder{}
+	rec.install(t)
+
+	wakeRunErr(t, wakeOpts("claude-code", wakeActionEnsure, "ns-a"), wakeStdin("sess-1", "/work/x"))
+	dir := wakeSessionDir("claude-code", "sess-1")
+
+	unlock, err := lockInboxFile(filepath.Join(dir, wakeLockFile), wakeLockTimeout)
+	if err != nil {
+		t.Fatalf("acquire lifecycle lock: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var stopLog string
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Stop runs with socketA in env, waiting on wakeLockFile.
+		stopLog = wakeRunErr(t, wakeOpts("claude-code", wakeActionStop, "ns-a"), wakeStdin("sess-1", "/work/x"))
+	}()
+
+	// Let stop block on the lock, then update listener.json to socketB before releasing.
+	time.Sleep(30 * time.Millisecond)
+	wakeRewriteListener(t, dir, func(r *wakeListenerRecord) {
+		r.Endpoint = socketA + ".other"
+	})
+	unlock()
+	wg.Wait()
+
+	if !strings.Contains(stopLog, "endpoint differs") {
+		t.Fatalf("expected wakeStop to observe updated endpoint under lock, got %q", stopLog)
+	}
+	if _, ok := wakeReadListener(dir); !ok {
+		t.Fatal("stale stop tore down listener despite endpoint change before lock acquisition")
+	}
+}

@@ -155,7 +155,7 @@ func connectCopilot(hooksPath, punkPath, serverURL string, messaging bool) (chan
 // command-building helper (connect.go) so isPunkManagedCopilot's
 // optional-quote tolerance on a later run applies identically.
 func punkCopilotHookCommand(punkPath, serverURL string) string {
-	return fmt.Sprintf("%s hook --from copilot --url %s", quotePunkPath(punkPath), serverURL)
+	return fmt.Sprintf("%s hook --from copilot --url %s", ShellQuote(punkPath), ShellQuote(serverURL))
 }
 
 // mergeCopilotEntries returns one event's entry list with any stale

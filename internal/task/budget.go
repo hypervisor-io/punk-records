@@ -62,7 +62,7 @@ func (l *Ledger) spend(ctx context.Context, taskID, kind string, amount int) err
 		}
 		if limit > 0 && newSpent > limit {
 			exhausted = true
-			if err := l.appendTx(ctx, tx, taskID, EventBudgetExhausted, "system",
+			if err := l.AppendTx(ctx, tx, taskID, EventBudgetExhausted, "system",
 				map[string]any{"kind": kind, "spent": newSpent, "budget": limit}); err != nil {
 				return err
 			}
@@ -74,7 +74,7 @@ func (l *Ledger) spend(ctx context.Context, taskID, kind string, amount int) err
 					StatusInputRequired, store.TimeToDB(l.now()), taskID); err != nil {
 					return err
 				}
-				return l.appendTx(ctx, tx, taskID, EventStatusChange, "system",
+				return l.AppendTx(ctx, tx, taskID, EventStatusChange, "system",
 					StatusChangePayload{From: StatusWorking, To: StatusInputRequired,
 						Reason: "budget exhausted: " + kind})
 			}

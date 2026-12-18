@@ -54,8 +54,9 @@ func TestCommandPromptsListed(t *testing.T) {
 		t.Fatalf("prompts/list = %v, want %v", got, want)
 	}
 
-	// argument schemas: namespace optional where relevant, recipient
-	// and text required for send/handoff, nothing for join/inbox.
+	// argument schemas: optional namespace/role on join, optional
+	// namespace/id on inbox, optional namespace on peers, recipient and
+	// text required for send/handoff, namespace required for consolidate.
 	required := map[string]map[string]string{} // prompt -> arg -> "required"|"optional"
 	for _, p := range res.Prompts {
 		if p.Description == "" {
@@ -74,8 +75,11 @@ func TestCommandPromptsListed(t *testing.T) {
 		}
 		required[p.Name] = m
 	}
-	if len(required["join"]) != 0 || len(required["inbox"]) != 0 {
-		t.Errorf("join/inbox take no arguments, got %v / %v", required["join"], required["inbox"])
+	if want := map[string]string{"namespace": "optional", "role": "optional"}; !equalArgMap(required["join"], want) {
+		t.Errorf("join arguments = %v, want %v", required["join"], want)
+	}
+	if want := map[string]string{"namespace": "optional", "id": "optional"}; !equalArgMap(required["inbox"], want) {
+		t.Errorf("inbox arguments = %v, want %v", required["inbox"], want)
 	}
 	if want := map[string]string{"namespace": "optional"}; !equalArgMap(required["peers"], want) {
 		t.Errorf("peers arguments = %v, want %v", required["peers"], want)
@@ -185,6 +189,37 @@ func TestCommandSendPromptRendersArguments(t *testing.T) {
 	}
 	if strings.Index(got, "Namespace: ns-a") > strings.Index(got, body) {
 		t.Fatalf("argument header must precede the shared body;\ngot:\n%s", got)
+	}
+}
+
+func TestCommandJoinAndInboxPromptsRenderArguments(t *testing.T) {
+	cs := session(t)
+	ctx := context.Background()
+	res, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "join",
+		Arguments: map[string]string{"namespace": "punk-coord", "role": "reviewer"},
+	})
+	if err != nil {
+		t.Fatalf("prompts/get join: %v", err)
+	}
+	got := promptText(t, res)
+	for _, want := range []string{"Namespace: punk-coord", "Role: reviewer"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("join prompt missing header line %q;\ngot:\n%s", want, got)
+		}
+	}
+	res, err = cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "inbox",
+		Arguments: map[string]string{"namespace": "punk-coord", "id": "msg-42"},
+	})
+	if err != nil {
+		t.Fatalf("prompts/get inbox: %v", err)
+	}
+	got = promptText(t, res)
+	for _, want := range []string{"Namespace: punk-coord", "Id: msg-42"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("inbox prompt missing header line %q;\ngot:\n%s", want, got)
+		}
 	}
 }
 

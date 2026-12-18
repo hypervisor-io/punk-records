@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hypervisor-io/punk-records/internal/authz"
+	"github.com/hypervisor-io/punk-records/internal/region"
 )
 
 // P4-A: the join tool - one call that registers the session's address in
@@ -185,14 +187,21 @@ func registerJoinTool(s *mcp.Server, d Deps, nsr *nsResolver) {
 				}
 				role += host
 			}
+			g := namespaceGateFrom(ctx)
+			if err := precheckInboxBind(ctx, d.Region, ns, address, g); err != nil {
+				return nil, joinOut{}, err
+			}
 			if err := d.Region.Register(ctx, ns, address, role); err != nil {
 				return nil, joinOut{}, err
 			}
 			// Join always binds: unlike plain register (which never
 			// auto-binds so cwd hops cannot rewire delivery), joining IS
 			// the explicit bind intent - the latest join wins, the same
-			// rule register(inbox:true) applies.
-			if err := d.Region.SetInboxBinding(ctx, ns, address); err != nil {
+			// rule register(inbox:true) applies, guarded against hijacking
+			// another namespace or verified owner's bound address.
+			if err := d.Region.SetInboxBindingFor(ctx, ns, address, gateSubject(g), func(existing region.InboxBindingInfo) bool {
+				return canRebindInbox(ctx, ns, g, existing)
+			}); err != nil {
 				return nil, joinOut{}, err
 			}
 			nsr.setJoined(req.Session, ns, address)
@@ -237,4 +246,35 @@ func registerJoinTool(s *mcp.Server, d Deps, nsr *nsResolver) {
 			})
 			return nil, out, nil
 		})
+}
+
+// canRebindInbox reports whether the caller represented by g may bind an
+// already-bound agent inbox into ns. Trusted transports (g == nil) are always
+// allowed. Under enforcement, an owned binding (SetBy != "") may only be
+// rebound by the same verified subject; an unowned binding (SetBy == "") may be
+// rebound within the same namespace or by a caller holding OpWrite on the
+// currently bound namespace.
+func canRebindInbox(ctx context.Context, ns string, g NamespaceGate, existing region.InboxBindingInfo) bool {
+	if g == nil {
+		return true
+	}
+	subj := gateSubject(g)
+	if existing.SetBy != "" {
+		return subj != "" && existing.SetBy == subj
+	}
+	return existing.Namespace == ns || g.Allow(ctx, existing.Namespace, authz.OpWrite)
+}
+
+func precheckInboxBind(ctx context.Context, reg *region.Store, ns, address string, g NamespaceGate) error {
+	if g == nil {
+		return nil
+	}
+	existing, ok, err := reg.InboxBindingInfo(ctx, address)
+	if err != nil {
+		return err
+	}
+	if ok && !canRebindInbox(ctx, ns, g, existing) {
+		return fmt.Errorf("bind %s to %s (already bound to %s): %w", address, ns, existing.Namespace, region.ErrInboxOwned)
+	}
+	return nil
 }

@@ -102,6 +102,8 @@ func (r DoctorReport) Render() string {
 // everything the way the connect commands do: the client's own default
 // config path, and the server from ResolveServer.
 type DoctorOptions struct {
+	Project       bool   // inspect project files instead of the default user installation
+	Messaging     bool   // fail if messaging is absent
 	ConfigPath    string // client config file; "" = the client's default (hermes: ~/.hermes/config.yaml; codex: $CODEX_HOME/hooks.json - a set path's DIRECTORY becomes the CODEX_HOME scope inspected for config.toml and the app-server socket)
 	AllowlistPath string // hermes only; "" = HermesAllowlistPath()
 	URLFlag       string // explicit server URL, same precedence as everywhere else in the CLI
@@ -111,18 +113,33 @@ type DoctorOptions struct {
 // doctorClients lists the clients Doctor supports, for the refusal
 // message. A new client adds its case to Doctor's switch and its name
 // here.
-var doctorClients = []string{"hermes", "codex"}
+var doctorClients = []string{"claude-code", "cursor", "opencode", "pi", "antigravity", "copilot", "hermes", "openclaw", "codex", "cline"}
 
 // Doctor runs one client's health report. It returns an error only when
 // the report itself cannot run (unknown client, unresolvable punk path);
 // broken wiring is reported as FAIL checks inside the report, never as
 // an error.
 func Doctor(ctx context.Context, client string, o DoctorOptions) (DoctorReport, error) {
+	if o.Project && (o.ConfigPath != "" || client == "hermes" || client == "openclaw") {
+		return DoctorReport{}, fmt.Errorf("doctor %s: --project requires a project-capable client and cannot be combined with --config", client)
+	}
+	if o.Dir == "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			return DoctorReport{}, err
+		}
+		o.Dir = dir
+	}
 	switch client {
 	case "hermes":
 		return doctorHermes(ctx, o)
 	case "codex":
+		if o.Project {
+			o.ConfigPath = filepath.Join(o.Dir, ".codex", "hooks.json")
+		}
 		return doctorCodex(ctx, o)
+	case "claude-code", "cursor", "opencode", "pi", "antigravity", "copilot", "openclaw", "cline":
+		return doctorClient(ctx, client, o)
 	}
 	return DoctorReport{}, fmt.Errorf("unknown doctor client %q, only %s supported", client, strings.Join(quoteList(doctorClients), ", "))
 }
@@ -263,6 +280,8 @@ func doctorHermes(ctx context.Context, o DoctorOptions) (DoctorReport, error) {
 	switch {
 	case root == nil:
 		add(DoctorWarn, "messaging", "cannot check messaging: config missing or unparseable")
+	case len(wiring.inbox) == 0 && o.Messaging:
+		add(DoctorFail, "messaging", "no inbox hook. Run punk connect hermes --messaging")
 	case len(wiring.inbox) == 0:
 		add(DoctorPass, "messaging", "not configured (no punk inbox entry in %s); messaging tools check skipped", configPath)
 	case !urlOK:
@@ -478,7 +497,9 @@ func doctorCredentialsCheck(add func(status, name, format string, args ...any), 
 		key = "API key resolved"
 	}
 	who := "agent identity not pinned (hook sessions self-register their address)"
-	if agent != "" {
+	if agentSource == "" {
+		who = "client identity not checked"
+	} else if agent != "" {
 		who = fmt.Sprintf("agent %s (%s)", agent, agentSource)
 	}
 	add(DoctorPass, "credentials", "server %s resolved from %s, %s, %s", serverURL, doctorServerSource(urlFlag), key, who)
@@ -505,6 +526,15 @@ func doctorServerCheck(ctx context.Context, add func(status, name, format string
 			add(DoctorPass, "server", "%s reachable (GET /healthz -> 200)", serverURL)
 		}
 	}
+}
+
+// CheckMessagingTools checks the same MCP delivery surface for connect and doctor.
+// An HTTP inbox can be reachable even with these server-side tools disabled.
+func CheckMessagingTools(tools []string) (string, error) {
+	if missing := doctorMissingMessagingTools(tools); len(missing) > 0 {
+		return "", fmt.Errorf("missing messaging tools %s. Enable messaging.enabled or PUNK_MESSAGING=1 on the server and restart it", strings.Join(missing, ", "))
+	}
+	return strings.Join(doctorMessagingTools, ", "), nil
 }
 
 // doctorMissingMessagingTools returns the delivery tools the advertised

@@ -201,6 +201,46 @@ func TestTouchUpdatesLastSeen(t *testing.T) {
 	}
 }
 
+func TestRegisterPreserveRole(t *testing.T) {
+	s, _ := newClaimTest(t)
+	ctx := context.Background()
+	// Fresh insert sets the fallback role.
+	if err := s.RegisterPreserveRole(ctx, "punk-handsfree", "claude-code:s1", "claude-code session /mnt/micron/handsfree"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Members(ctx, "punk-handsfree")
+	if err != nil || len(m) != 1 || m[0].Role != "claude-code session /mnt/micron/handsfree" {
+		t.Fatalf("fresh preserve-role register = %+v %v", m, err)
+	}
+	// Explicit Register still updates the role.
+	if err := s.Register(ctx, "punk-handsfree", "claude-code:s1", "planner"); err != nil {
+		t.Fatal(err)
+	}
+	// Subsequent background preserve-role registration advances last_seen_at without clobbering "planner".
+	prevSeen := m[0].LastSeenAt
+	if err := s.RegisterPreserveRole(ctx, "punk-handsfree", "claude-code:s1", "claude-code session /mnt/micron/handsfree"); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.Members(ctx, "punk-handsfree")
+	if err != nil || len(m) != 1 || m[0].Role != "planner" {
+		t.Fatalf("preserve-role overwrote explicit role: %+v %v", m, err)
+	}
+	if m[0].LastSeenAt <= prevSeen {
+		t.Fatalf("preserve-role did not advance last_seen_at: %+v", m[0])
+	}
+	// Blank/whitespace stored role gets filled by preserve-role.
+	if err := s.Register(ctx, "punk-handsfree", "claude-code:s2", "   "); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterPreserveRole(ctx, "punk-handsfree", "claude-code:s2", "claude-code session /work"); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.Members(ctx, "punk-handsfree")
+	if err != nil || len(m) != 2 || m[1].Role != "claude-code session /work" {
+		t.Fatalf("blank role should be populated by preserve-role: %+v %v", m, err)
+	}
+}
+
 func TestMembersListeningAndActive(t *testing.T) {
 	s := newTest(t)
 	ctx := context.Background()

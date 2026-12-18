@@ -175,15 +175,15 @@ func (s *Store) Diagnose(ctx context.Context, ns string) (*Diagnosis, error) {
 			// key-prefix filter: every key in the namespace, not one subtree.
 			if err := s.db.QueryRowContext(ctx, s.db.Rebind(`
 				SELECT count(*) FROM memories m
-				JOIN (
-				    SELECT key, MAX(created_at) AS mc
-				    FROM memories
-				    WHERE namespace_id = $1
-				    GROUP BY key
-				) latest ON m.key = latest.key AND m.created_at = latest.mc
 				WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
 				  AND (m.expiration_date IS NULL OR m.expiration_date > $2)
-				  AND m.embedding IS NULL`),
+				  AND m.embedding IS NULL
+				  AND NOT EXISTS (
+				      SELECT 1 FROM memories m2
+				      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+				        AND m2.created_at >= m.created_at
+				        AND (m2.created_at > m.created_at OR m2.id > m.id)
+				  )`),
 				nsID, store.TimeToDB(now)).Scan(&d.MissingEmbeddings); err != nil {
 				return nil, fmt.Errorf("diagnose missing embeddings: %w", err)
 			}

@@ -60,6 +60,13 @@ func TestConnectAntigravityCreatesGoldenContent(t *testing.T) {
         "type": "command"
       }
     ],
+    "SessionStart": [
+      {
+        "command": "/usr/local/bin/punk hook --from antigravity --event SessionStart --url http://localhost:9090",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
     "Stop": [
       {
         "command": "/usr/local/bin/punk hook --from antigravity --event Stop --url http://localhost:9090",
@@ -384,7 +391,7 @@ func TestConnectAntigravityHostilePunkPathQuoting(t *testing.T) {
 	m := readAntigravityHooks(t, path)
 	punk := m["punk"].(map[string]any)
 
-	wantCmd := `"/opt/my apps/punk" hook --from antigravity --event %s --url http://localhost:9090`
+	wantCmd := `'/opt/my apps/punk' hook --from antigravity --event %s --url http://localhost:9090`
 	postGroups := punk["PostToolUse"].([]any)
 	if len(postGroups) != 1 {
 		t.Fatalf("expected exactly one PostToolUse group, got %d", len(postGroups))
@@ -392,6 +399,13 @@ func TestConnectAntigravityHostilePunkPathQuoting(t *testing.T) {
 	postHooks := postGroups[0].(map[string]any)["hooks"].([]any)
 	if got := postHooks[0].(map[string]any)["command"].(string); got != fmt.Sprintf(wantCmd, "PostToolUse") {
 		t.Fatalf("PostToolUse command = %q, want %q", got, fmt.Sprintf(wantCmd, "PostToolUse"))
+	}
+	sess := punk["SessionStart"].([]any)
+	if len(sess) != 1 {
+		t.Fatalf("expected exactly one SessionStart entry, got %d", len(sess))
+	}
+	if got := sess[0].(map[string]any)["command"].(string); got != fmt.Sprintf(wantCmd, "SessionStart") {
+		t.Fatalf("SessionStart command = %q, want %q", got, fmt.Sprintf(wantCmd, "SessionStart"))
 	}
 	pre := punk["PreInvocation"].([]any)
 	if len(pre) != 1 {
@@ -510,5 +524,72 @@ func TestConnectAntigravityWithoutMessagingHasNoInboxEntries(t *testing.T) {
 	raw, _ := os.ReadFile(path)
 	if strings.Contains(string(raw), " hook inbox") {
 		t.Fatalf("non-messaging connect wrote an inbox entry: %s", raw)
+	}
+}
+
+func TestConnectAntigravityNSAndMessagingNS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hooks.json")
+	const ns = "agent-ag-proj-123456"
+
+	// Seed a legacy pre-SessionStart config (no SessionStart, stale PreInvocation
+	// capture without --ns) to prove reconnect replaces stale PreInvocation and
+	// adds SessionStart with --ns pinned.
+	legacy := `{
+  "punk": {
+    "PreInvocation": [
+      {"type": "command", "command": "/usr/local/bin/punk hook --from antigravity --event PreInvocation --url http://old:1", "timeout": 10}
+    ]
+  }
+}`
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := ConnectAntigravityNS(path, "/usr/local/bin/punk", "http://localhost:9090", ns)
+	if err != nil || !changed {
+		t.Fatalf("ConnectAntigravityNS: changed=%v err=%v", changed, err)
+	}
+	m := readAntigravityHooks(t, path)
+	punk := m["punk"].(map[string]any)
+	for _, ev := range []string{"SessionStart", "PreInvocation", "Stop"} {
+		entries := punk[ev].([]any)
+		if len(entries) != 1 {
+			t.Fatalf("%s: expected 1 entry, got %v", ev, entries)
+		}
+		want := "/usr/local/bin/punk hook --from antigravity --event " + ev + " --url http://localhost:9090 --ns " + ns
+		if got := entries[0].(map[string]any)["command"]; got != want {
+			t.Fatalf("%s command = %q, want %q", ev, got, want)
+		}
+	}
+	postGroup := punk["PostToolUse"].([]any)[0].(map[string]any)
+	postCmd := postGroup["hooks"].([]any)[0].(map[string]any)["command"]
+	wantPost := "/usr/local/bin/punk hook --from antigravity --event PostToolUse --url http://localhost:9090 --ns " + ns
+	if postCmd != wantPost {
+		t.Fatalf("PostToolUse command = %q, want %q", postCmd, wantPost)
+	}
+	if changed, err := ConnectAntigravityNS(path, "/usr/local/bin/punk", "http://localhost:9090", ns); err != nil || changed {
+		t.Fatalf("idempotent ConnectAntigravityNS: changed=%v err=%v", changed, err)
+	}
+
+	changed, err = ConnectAntigravityMessagingNS(path, "/usr/local/bin/punk", "http://localhost:9090", ns)
+	if err != nil || !changed {
+		t.Fatalf("ConnectAntigravityMessagingNS: changed=%v err=%v", changed, err)
+	}
+	m = readAntigravityHooks(t, path)
+	punk = m["punk"].(map[string]any)
+	for _, tc := range []struct{ ev, mode string }{{"PreInvocation", "context"}, {"Stop", "continue"}} {
+		entries := punk[tc.ev].([]any)
+		if len(entries) != 2 {
+			t.Fatalf("%s: expected 2 entries, got %v", tc.ev, entries)
+		}
+		inboxCmd := entries[1].(map[string]any)["command"].(string)
+		wantInbox := "/usr/local/bin/punk hook inbox --client antigravity --mode " + tc.mode + " --event " + tc.ev + " --url http://localhost:9090 --ns " + ns + " --messaging"
+		if inboxCmd != wantInbox {
+			t.Fatalf("%s inbox command = %q, want %q", tc.ev, inboxCmd, wantInbox)
+		}
+	}
+	if changed, err := ConnectAntigravityMessagingNS(path, "/usr/local/bin/punk", "http://localhost:9090", ns); err != nil || changed {
+		t.Fatalf("idempotent ConnectAntigravityMessagingNS: changed=%v err=%v", changed, err)
 	}
 }

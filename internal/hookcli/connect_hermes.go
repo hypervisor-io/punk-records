@@ -405,7 +405,7 @@ func isPunkManagedHermes(cmd, punkPath string) bool {
 // payloads, which forced per-event command strings), so translateHermes
 // identifies the event from stdin and no --event flag is needed.
 func punkHermesHookCommand(punkPath, serverURL string) string {
-	return fmt.Sprintf("%s hook --from hermes --url %s", quotePunkPath(punkPath), serverURL)
+	return fmt.Sprintf("%s hook --from hermes --url %s", ShellQuote(punkPath), ShellQuote(serverURL))
 }
 
 // encodeHermesConfig renders the merged document the way ConnectHermes

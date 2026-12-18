@@ -95,9 +95,9 @@ type EstimateOptions struct {
 // batches keys per call. InputBytes is the exact byte count of the text
 // this stage actually sends: the stored chunk bodies for the entity
 // stage, and - for an embed_link stage that has to embed because the
-// writer did not - the stored bodies again, because memory.enrichKey
-// backfills from facts[self].Body alone, never the keyed text the write
-// path uses. EstimatedPromptTokens and EstimatedCompletionTokens are
+// writer did not - the keyed input embedText(key, body) (matching
+// write_embedding and memory.enrichKey's backfill input).
+// EstimatedPromptTokens and EstimatedCompletionTokens are
 // estimates over those bytes (punk counts tokens as bytes/4, and
 // completion tokens are a heuristic), so neither is a measurement and
 // neither becomes one because the model ID or the price table is known.
@@ -325,13 +325,11 @@ func DryRun(ctx context.Context, s *memory.Store, ns, prefix string, spec Spec, 
 			} else {
 				// nothing was embedded at write time, so this stage embeds
 				// the changed chunks itself when the processor drains the
-				// outbox. Its input is NOT the keyed text the write path
-				// sends: memory.enrichKey backfills from the stored body
-				// alone (facts[self].Body), so the forecast is sized over
-				// the bodies, one call per chunk.
+				// outbox. memory.enrichKey backfills using embedText(key,
+				// body), matching the write-time embedder's input shape.
 				se.ModelCalls = changed
-				se.InputBytes = bodyBytes
-				se.EstimatedPromptTokens = bodyTokens
+				se.InputBytes = embedBytes
+				se.EstimatedPromptTokens = embedTokens
 			}
 		case entityStage:
 			se.ModelCalls = changed
@@ -473,8 +471,8 @@ func exclusions(spec Spec, opts EstimateOptions, stages []memory.PipelineStage,
 			ex = append(ex,
 				fmt.Sprintf("no embedder is wired on the store this preview ran against, so the writer would store every chunk unembedded: the %d embedding call(s) are predicted for the %s stage instead, which runs when the configured server drains the outbox",
 					est.Changed, stages[embedStage].Name),
-				fmt.Sprintf("that stage's exact input is the %d stored body bytes, not the %d keyed bytes a write-time embedding would send: memory.enrichKey backfills from facts[self].Body alone, so the two shapes are priced separately",
-					est.InputBytes, est.EmbedInputBytes))
+				fmt.Sprintf("that stage's exact input is %d bytes of keyed text: memory.enrichKey backfills using embedText(key, body), matching the write-time embedding shape",
+					est.EmbedInputBytes))
 		}
 	} else if !est.WriterEmbeds {
 		ex = append(ex, "no embedder is wired on the store this preview ran against and the configured stages include no embed_link stage: no embedding is predicted at all")

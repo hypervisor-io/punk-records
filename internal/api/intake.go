@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/hypervisor-io/punk-records/internal/authz"
 	"github.com/hypervisor-io/punk-records/internal/task"
 )
 
@@ -27,6 +28,10 @@ func (s *Server) handleIntakeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(in.Source) == "" || strings.TrimSpace(in.ExternalRef) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source and external_ref are required"})
+		return
+	}
+	// agent.Runtime reads (Recall/ListKeys) and writes (Remember) t.Source.
+	if !s.authorizeResolved(w, r, in.Source, authz.OpWrite) || !s.authorizeResolved(w, r, in.Source, authz.OpRead) {
 		return
 	}
 	tk, created, err := s.ledger.Submit(r.Context(), task.SubmitInput{

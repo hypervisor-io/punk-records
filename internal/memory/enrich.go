@@ -91,7 +91,7 @@ func (s *Store) enrichKey(ctx context.Context, ns, key string, threshold float64
 		if !ok {
 			return 0, nil
 		}
-		vv, err := s.embedder.Embed(ctx, []string{facts[self].Body})
+		vv, err := s.embedder.Embed(ctx, []string{embedText(key, facts[self].Body)})
 		if err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrEmbedding, err)
 		}
@@ -571,13 +571,14 @@ func (s *Store) planEntityApply(ctx context.Context, ns, key string, names []str
 		// can never diverge (a create landing between separate live/head
 		// reads would pin a baseline the plan's content was not computed
 		// from).
-		head, live, err := s.entityPlanHead(ctx, ns, e.key)
+		head, headEmb, live, err := s.entityPlanHeadWithEmbedding(ctx, ns, e.key)
 		if err != nil {
 			return nil, 0, err
 		}
 		attrs := map[string]any{}
 		prevID := ""
 		expectAbsent := false
+		var reuseEmb []byte
 		switch {
 		case live:
 			carryEntityMergeLineage(attrs, *head) // merge-owned lineage rides the superseding revision verbatim
@@ -585,6 +586,9 @@ func (s *Store) planEntityApply(ctx context.Context, ns, key string, names []str
 				count = mc + 1
 			}
 			name = head.Body // keep first-seen casing
+			if name == head.Body && len(headEmb) > 0 {
+				reuseEmb = headEmb
+			}
 			// the plan's mention_count union assumed this exact target
 			// revision; pin it so a superseded plan is rejected at the
 			// fence instead of overwriting a concurrent writer's head.
@@ -604,11 +608,11 @@ func (s *Store) planEntityApply(ctx context.Context, ns, key string, names []str
 			expectAbsent = true
 		}
 		attrs["mention_count"] = count
-		wp, err := s.writePrepare(ctx, WriteInput{
+		wp, err := s.writePrepareWithEmbedding(ctx, WriteInput{
 			Namespace: ns, Key: e.key, Body: name,
 			Attributes: attrs,
 			Writer:     "enricher", Importance: 0.3,
-		})
+		}, reuseEmb)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -666,6 +670,19 @@ func (s *Store) applyEntityPlanReplanning(ctx context.Context, ns, srcKey string
 			return err
 		}
 	}
+}
+
+// maxEntitySourceFacts caps source_facts retained in an entity's attributes.
+// source_facts stays in attributes (rather than a separate table) so bi-temporal
+// as-of reads, merges/merge_base lineage, and RevertEntityMerge keep their exact
+// contracts, while the cap bounds O(N^2) JSON row growth on high-churn entities.
+const maxEntitySourceFacts = 256
+
+func capTailStrings(s []string, max int) []string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return append([]string(nil), s[len(s)-max:]...)
 }
 
 // planTypedSourceApply computes the typed-mode derived write set one
@@ -743,13 +760,15 @@ func (s *Store) planTypedSourceApply(ctx context.Context, ns, src string, subs [
 		// can never diverge (a create landing between separate live/head
 		// reads would pin a baseline the plan's content was not computed
 		// from).
-		head, live, err := s.entityPlanHead(ctx, ns, e.key)
+		head, headEmb, live, err := s.entityPlanHeadWithEmbedding(ctx, ns, e.key)
 		if err != nil {
 			return nil, err
 		}
 		priorIDs := map[string]bool{}
+		var priorSources []string
 		if live {
-			for _, id := range attrStringList(*head, "source_facts") {
+			priorSources = attrStringList(*head, "source_facts")
+			for _, id := range priorSources {
 				priorIDs[id] = true
 			}
 		}
@@ -780,7 +799,7 @@ func (s *Store) planTypedSourceApply(ctx context.Context, ns, src string, subs [
 		attrs := map[string]any{
 			"entity_type":   e.typ,
 			"mention_count": bump,
-			"source_facts":  append([]string(nil), e.sourceIDs...),
+			"source_facts":  capTailStrings(append([]string(nil), e.sourceIDs...), maxEntitySourceFacts),
 		}
 		if len(e.aliases) > 0 {
 			attrs["aliases"] = append([]string(nil), e.aliases...)
@@ -790,18 +809,32 @@ func (s *Store) planTypedSourceApply(ctx context.Context, ns, src string, subs [
 		}
 		prevID := ""
 		expectAbsent := false
+		var reuseEmb []byte
 		switch {
 		case live:
 			if mc, ok := head.Attributes["mention_count"].(float64); ok {
 				attrs["mention_count"] = mc + bump
 			}
 			name = head.Body // keep first-seen casing
-			if al := unionStrings(entityAliases(*head), e.aliases); len(al) > 0 {
+			if name == head.Body && len(headEmb) > 0 {
+				reuseEmb = headEmb
+			}
+			priorAliases := entityAliases(*head)
+			al := unionStrings(priorAliases, e.aliases)
+			if len(al) > 0 {
 				attrs["aliases"] = al
 			} else {
 				delete(attrs, "aliases")
 			}
-			attrs["source_facts"] = unionStrings(attrStringList(*head, "source_facts"), e.sourceIDs)
+			// If the source key is already linked, aliases didn't expand,
+			// declared_type wasn't newly added, and source_facts is already
+			// at cap, skip another full-row entity rewrite.
+			prevDeclared, _ := head.Attributes["declared_type"].(string)
+			declaredAdded := e.declared != "" && prevDeclared != e.declared
+			if !newSource && len(priorSources) >= maxEntitySourceFacts && len(al) == len(priorAliases) && !declaredAdded {
+				continue
+			}
+			attrs["source_facts"] = capTailStrings(unionStrings(priorSources, e.sourceIDs), maxEntitySourceFacts)
 			// derived attrs win; everything else the entity carried
 			// (declared_type when not redeclared, merge lineage, any
 			// other foreign attribute) is preserved, not rebuilt away.
@@ -825,11 +858,11 @@ func (s *Store) planTypedSourceApply(ctx context.Context, ns, src string, subs [
 			// theirs.
 			expectAbsent = true
 		}
-		wp, err := s.writePrepare(ctx, WriteInput{
+		wp, err := s.writePrepareWithEmbedding(ctx, WriteInput{
 			Namespace: ns, Key: e.key, Body: name,
 			Attributes: attrs,
 			Writer:     "enricher", Importance: 0.3,
-		})
+		}, reuseEmb)
 		if err != nil {
 			return nil, err
 		}

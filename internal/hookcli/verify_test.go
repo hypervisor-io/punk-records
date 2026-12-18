@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -79,5 +80,54 @@ func TestFileURI(t *testing.T) {
 	}
 	if got := fileURI(`C:\work\repo`); got != "file:///C:/work/repo" && got != `file:///C:\work\repo` {
 		t.Fatalf("windows: %s", got)
+	}
+}
+
+func TestVerifyMCPRejectsUnresolvedWhoami(t *testing.T) {
+	for _, isError := range []bool{true, false} {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		srv.AddTool(&mcp.Tool{Name: "whoami", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{IsError: isError, Content: []mcp.Content{&mcp.TextContent{Text: "no namespace"}}}, nil
+		})
+		ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+		_, err := VerifyMCP(context.Background(), ts.URL, "", "")
+		ts.Close()
+		if err == nil {
+			t.Fatalf("accepted a whoami response without a namespace, isError=%v", isError)
+		}
+	}
+}
+
+func TestVerifyNamespaceAlignmentWarningsParameterizesClient(t *testing.T) {
+	al := NamespaceAlignment{
+		Dir:           "/repo",
+		Captures:      []CaptureDestination{{Namespace: "agent-repo", Source: "path"}},
+		Capture:       "agent-repo",
+		CaptureSource: "path",
+		MCPPin:        "agent-pin",
+		Pinned:        true,
+		Roots:         VerifyReport{Namespace: "agent-pin", Source: "header"},
+		NoRoots:       VerifyReport{Namespace: "agent-pin", Source: "header"},
+	}
+
+	agWarnings := strings.Join(al.WarningsFor("antigravity"), "\n")
+	if !strings.Contains(agWarnings, "punk connect antigravity --project") {
+		t.Fatalf("expected parameterized client name in warning:\n%s", agWarnings)
+	}
+	if strings.Contains(agWarnings, "punk connect codex --project") {
+		t.Fatalf("must not hardcode codex when client=antigravity:\n%s", agWarnings)
+	}
+
+	// Empty client defaults to codex for backwards compatibility.
+	defaultWarnings := strings.Join(al.Warnings(), "\n")
+	if !strings.Contains(defaultWarnings, "punk connect codex --project") {
+		t.Fatalf("expected empty client to default to codex:\n%s", defaultWarnings)
+	}
+
+	// Client field on NamespaceAlignment is also honored by Warnings().
+	al.Client = "antigravity"
+	fieldWarnings := strings.Join(al.Warnings(), "\n")
+	if !strings.Contains(fieldWarnings, "punk connect antigravity --project") {
+		t.Fatalf("expected Client field to parameterize Warnings():\n%s", fieldWarnings)
 	}
 }

@@ -3,8 +3,10 @@ package memory
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -363,8 +365,9 @@ func (s *Store) ReembedAll(ctx context.Context, ns string, batch int) (int, erro
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`
 		SELECT m.id, m.key, m.body FROM memories m
 		WHERE m.namespace_id = $1 AND m.action <> 'tombstone' AND m.invalid_at IS NULL
-		  AND m.created_at = (SELECT MAX(created_at) FROM memories
-		                      WHERE namespace_id = m.namespace_id AND key = m.key)
+		  AND m.id = (SELECT m2.id FROM memories m2
+		              WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		              ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
 		ORDER BY m.key`), nsID)
 	if err != nil {
 		return 0, err
@@ -433,19 +436,26 @@ func (s *Store) liveWithVectors(ctx context.Context, ns string) ([]Fact, [][]flo
 // either, since this is the read path behind VectorSearch,
 // HybridSearchScored, and unified_search's vector arm.
 func (s *Store) liveVectorRows(ctx context.Context, ns string) ([]Fact, [][]byte, error) {
-	nsID, ok, err := s.namespaceID(ctx, ns)
-	if err != nil || !ok {
-		return nil, nil, err
+	var nsID int64
+	err := s.db.Reader().QueryRowContext(ctx, s.db.Rebind(
+		`SELECT id FROM namespaces WHERE name = $1`), ns).Scan(&nsID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`
+	if err != nil {
+		return nil, nil, fmt.Errorf("lookup namespace: %w", err)
+	}
+	rows, err := s.db.Reader().QueryContext(ctx, s.db.Rebind(`
 		SELECT `+factCols+`, m.embedding
 		FROM memories m
-		JOIN (
-		    SELECT key, MAX(created_at) AS mc FROM memories
-		    WHERE namespace_id = $1 GROUP BY key
-		) latest ON m.key = latest.key AND m.created_at = latest.mc
 		WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
 		  AND (m.expiration_date IS NULL OR m.expiration_date > $2)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories m2
+		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		        AND m2.created_at >= m.created_at
+		        AND (m2.created_at > m.created_at OR m2.id > m.id)
+		  )
 		ORDER BY m.key`), nsID, store.TimeToDB(s.now()))
 	if err != nil {
 		return nil, nil, err
@@ -453,18 +463,38 @@ func (s *Store) liveVectorRows(ctx context.Context, ns string) ([]Fact, [][]byte
 	defer rows.Close()
 	var facts []Fact
 	var raws [][]byte
+	var quarantine []*rowError
 	for rows.Next() {
 		f, extra, err := scanFactRow(rows, 1)
 		if err != nil {
+			var re *rowError
+			if errors.As(err, &re) {
+				quarantine = append(quarantine, re)
+				continue
+			}
 			return nil, nil, err
 		}
 		f.Namespace = ns
 		facts = append(facts, *f)
 		if b, ok := extra[0].([]byte); ok && len(b) > 0 {
-			raws = append(raws, b)
+			raws = append(raws, append([]byte(nil), b...))
 		} else {
 			raws = append(raws, nil)
 		}
 	}
-	return facts, raws, rows.Err()
+	rerr := rows.Err()
+	// Close the reader cursor before quarantine starts a write transaction
+	// (in-memory SQLite shares one connection across Reader and DB).
+	if cerr := rows.Close(); cerr != nil && rerr == nil {
+		rerr = cerr
+	}
+	if rerr != nil {
+		return nil, nil, rerr
+	}
+	for _, b := range quarantine {
+		if err := s.quarantineRow(ctx, nsID, b.id, b.raw, b.reason); err != nil {
+			return nil, nil, err
+		}
+	}
+	return facts, raws, nil
 }

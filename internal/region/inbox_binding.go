@@ -16,6 +16,11 @@ import (
 // an address can only bind its inbox to a region it actually joined.
 var ErrNotMember = errors.New("region: agent is not a member of namespace")
 
+// ErrInboxOwned is returned by SetInboxBindingFor when an agent's inbox is
+// already bound to another namespace or verified owner and the rebind policy
+// rejects hijacking it.
+var ErrInboxOwned = errors.New("region: inbox is already bound to another namespace or owner")
+
 // SetInboxBinding binds an agent address's inbox to ns: after this,
 // namespace-resolution reads (GET /v1/agent/namespace with agent=) for
 // that address answer ns instead of the cwd-derived namespace, until a
@@ -44,23 +49,48 @@ func (s *Store) SetInboxBinding(ctx context.Context, ns, agent string) error {
 // setter and time together. An empty setBy stores the unknown default
 // rather than a fabricated name.
 func (s *Store) SetInboxBindingAs(ctx context.Context, ns, agent, setBy string) error {
+	return s.SetInboxBindingFor(ctx, ns, agent, setBy, nil)
+}
+
+// SetInboxBindingFor atomically checks membership, checks any existing binding
+// against allowRebind (when non-nil), and upserts the binding in one
+// transaction. Returning false from allowRebind fails with ErrInboxOwned.
+func (s *Store) SetInboxBindingFor(ctx context.Context, ns, agent, setBy string, allowRebind func(InboxBindingInfo) bool) error {
 	if ns == "" || agent == "" {
 		return fmt.Errorf("region: namespace and agent required")
 	}
-	var one int
-	err := s.db.QueryRowContext(ctx, s.db.Rebind(
-		`SELECT 1 FROM region_members WHERE namespace = $1 AND agent = $2`), ns, agent).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("region: bind %s to %s: %w", agent, ns, ErrNotMember)
-	}
-	if err != nil {
+	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, s.db.Rebind(
+			`SELECT 1 FROM region_members WHERE namespace = $1 AND agent = $2`), ns, agent).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("region: bind %s to %s: %w", agent, ns, ErrNotMember)
+		}
+		if err != nil {
+			return err
+		}
+		if allowRebind != nil {
+			q := `SELECT namespace, set_by, set_at FROM agent_inbox_bindings WHERE agent = $1`
+			if s.db.Driver == "postgres" {
+				q += ` FOR UPDATE`
+			}
+			var existing InboxBindingInfo
+			err := tx.QueryRowContext(ctx, s.db.Rebind(q), agent).
+				Scan(&existing.Namespace, &existing.SetBy, &existing.SetAt)
+			if err == nil {
+				if !allowRebind(existing) {
+					return fmt.Errorf("region: bind %s to %s (bound to %s): %w", agent, ns, existing.Namespace, ErrInboxOwned)
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, s.db.Rebind(`
+			INSERT INTO agent_inbox_bindings (agent, namespace, set_by, set_at) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (agent) DO UPDATE SET namespace = excluded.namespace, set_by = excluded.set_by, set_at = excluded.set_at`),
+			agent, ns, setBy, store.TimeToDB(s.now()))
 		return err
-	}
-	_, err = s.db.ExecContext(ctx, s.db.Rebind(`
-		INSERT INTO agent_inbox_bindings (agent, namespace, set_by, set_at) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (agent) DO UPDATE SET namespace = excluded.namespace, set_by = excluded.set_by, set_at = excluded.set_at`),
-		agent, ns, setBy, store.TimeToDB(s.now()))
-	return err
+	})
 }
 
 // InboxBindingInfo is the full stored binding (P3-D visibility): where

@@ -141,9 +141,14 @@ func pruneAttempts(st *wakeState, now time.Time, window time.Duration) {
 }
 
 // reserveAttempt appends one attempt timestamp and persists it before
-// the caller attempts any host handoff.
+// the caller attempts any host handoff. Timestamps are clamped to at least
+// the previous entry so an NTP step-back never leaves Attempts unsorted.
 func reserveAttempt(dir string, st *wakeState, now time.Time) error {
-	st.Attempts = append(st.Attempts, now.UnixNano())
+	ts := now.UnixNano()
+	if n := len(st.Attempts); n > 0 && ts < st.Attempts[n-1] {
+		ts = st.Attempts[n-1]
+	}
+	st.Attempts = append(st.Attempts, ts)
 	return saveWakeState(dir, st)
 }
 

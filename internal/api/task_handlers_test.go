@@ -58,11 +58,13 @@ func taskServer(t *testing.T) *Server {
 	now := func() time.Time { clk = clk.Add(time.Millisecond); return clk }
 	ledger := task.NewLedger(db, now)
 	router := route.New(db, reg, ledger, nil, now)
-	return New(testLogger(), Deps{
+	s := New(testLogger(), Deps{
 		Ledger: ledger, Router: router, Reg: reg,
 		Proposals:     policy.NewProposals(db, now),
 		DefaultBudget: task.Budget{Tokens: 1000, ToolCalls: 10, WallMS: 60000, Subagents: 1},
 	})
+	t.Cleanup(s.Close)
+	return s
 }
 
 func TestTaskSubmitRouteFetch(t *testing.T) {

@@ -311,6 +311,7 @@ type runner struct {
 
 	wakeCh     chan struct{} // coalesced hints, capacity 1
 	recheck    *time.Timer   // scheduled re-scan without a hint
+	busyUntil  time.Time     // loop-only: defers SSE hints during busyRetry
 	registered atomic.Bool   // diagnostics only flow for members
 
 	diagMu     sync.Mutex
@@ -520,10 +521,15 @@ func (r *runner) loop(ctx context.Context) error {
 			case <-r.wakeCh:
 			default:
 			}
+			if !r.busyUntil.IsZero() && time.Now().Before(r.busyUntil) {
+				continue
+			}
+			r.busyUntil = time.Time{}
 			if err := r.processWake(ctx); err != nil {
 				return err
 			}
 		case <-r.recheck.C:
+			r.busyUntil = time.Time{}
 			if err := r.processWake(ctx); err != nil {
 				return err
 			}
@@ -694,10 +700,12 @@ func (r *runner) processWake(ctx context.Context) error {
 	case errors.Is(err, ErrBusy):
 		// Deferral: nothing reached the host, so the reservation is
 		// refunded and the same unread is retried after busyRetry without
-		// needing a new hint.
+		// needing a new hint. Incoming SSE hints stay deferred until busyUntil.
 		_ = refundAttempt(r.stateDir, r.st)
+		until := time.Now().Add(timing.busyRetry)
+		r.busyUntil = until
 		r.setDiag(diagReport{state: "waiting_for_idle", lastError: "busy",
-			nextAttemptAt: now.Add(timing.busyRetry),
+			nextAttemptAt: until,
 			wakeCount:     r.activeAttempts()})
 		r.scheduleAfter(timing.busyRetry)
 	case errors.Is(err, ErrUnavailable):
@@ -786,7 +794,7 @@ func (r *runner) registerLoop(ctx context.Context) error {
 			Status string `json:"status"`
 		}
 		err := r.doJSON(ctx, http.MethodPost, r.nsURL("/members"),
-			map[string]string{"agent": r.address, "role": r.cfg.Client + " wake listener"}, &out)
+			map[string]any{"agent": r.address, "role": r.cfg.Client + " wake listener", "preserve_role": true}, &out)
 		if err == nil && out.Status == "registered" {
 			return nil
 		}

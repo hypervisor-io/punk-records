@@ -58,6 +58,14 @@ var (
 		Name:        "namespace",
 		Description: "punk namespace to run the command in; empty uses the session's [PUNK ROUTING] namespace",
 	}
+	promptArgRole = &mcp.PromptArgument{
+		Name:        "role",
+		Description: "optional role label to register with join (metadata)",
+	}
+	promptArgMessageID = &mcp.PromptArgument{
+		Name:        "id",
+		Description: "optional message id to recover full text via read_messages",
+	}
 	promptArgRecipient = &mcp.PromptArgument{
 		Name:        "recipient",
 		Description: "exact punk address of the peer to message or hand off to (find it with the peers prompt)",
@@ -77,12 +85,14 @@ var (
 
 // commandPrompts is the prompt table in prompts/list order.
 var commandPrompts = []commandPrompt{
-	{name: "join", command: hookcli.CommandJoin},
+	{name: "join", command: hookcli.CommandJoin,
+		args: []*mcp.PromptArgument{promptArgNamespace, promptArgRole}},
 	{name: "peers", command: hookcli.CommandPeers,
 		args: []*mcp.PromptArgument{promptArgNamespace}},
 	{name: "send", command: hookcli.CommandSend,
 		args: []*mcp.PromptArgument{promptArgNamespace, promptArgRecipient, promptArgText}},
-	{name: "inbox", command: hookcli.CommandInbox},
+	{name: "inbox", command: hookcli.CommandInbox,
+		args: []*mcp.PromptArgument{promptArgNamespace, promptArgMessageID}},
 	{name: "handoff", command: hookcli.CommandHandoff,
 		args: []*mcp.PromptArgument{promptArgNamespace, promptArgRecipient, promptArgText}},
 	{name: "consolidate", command: hookcli.CommandConsolidate,

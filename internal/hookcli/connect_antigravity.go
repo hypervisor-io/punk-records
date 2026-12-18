@@ -1,9 +1,6 @@
 package hookcli
 
-import (
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // P2-C note - client-native command files: Antigravity's legacy
 // "workflows" format (.agents/workflows/<name>.md workspace,
@@ -63,39 +60,26 @@ var antigravityGroupEvents = []string{"PostToolUse"}
 
 // antigravityFlatEvents lists the events using the FLAT handler-list shape
 // - array elements are {"type":"command","command":...,"timeout":...}
-// handler objects directly, no matcher/hooks wrapper - per the docs'
-// "reminder" example (`"PreInvocation": [{"type":"command","command":
-// "./scripts/reminder.sh"}]`) and the "Note" that "For PreInvocation,
-// PostInvocation, and Stop, the structure is simpler ... and the matcher
-// is ignored".
+// handler objects directly, no matcher/hooks wrapper - per Antigravity's
+// hooks.md contract for SessionStart, PreInvocation, PostInvocation, and
+// Stop.
 //
-// Punk wires PreInvocation (doubles as session-start capture AND
-// context-injection, gated to the conversation's first model call - see
-// translateAntigravity in normalize.go and RunFromAntigravity in
-// hookcli.go) and Stop (terminal capture, with its own required-decision
-// reply - see RunFromAntigravity). PostInvocation is deliberately left
-// unwired: antigravity.google/docs/hooks documents its input schema as
-// IDENTICAL to PreInvocation's (invocationNum, initialNumSteps, plus the
-// common fields) with no error/result/output field of its own, so it
-// offers no capturable signal PreInvocation doesn't already give punk one
-// invocation earlier in the same loop - wiring it would only double the
-// hook-call overhead per model invocation for zero new information.
-var antigravityFlatEvents = []string{"PreInvocation", "Stop"}
+// Punk wires SessionStart (session-start capture AND initial memory
+// injection), PreInvocation (per-turn UserPromptSubmit capture of
+// lastUserInput on invocationNum==0), and Stop (terminal capture, with
+// its own required-decision reply - see RunFromAntigravity).
+// PostInvocation is deliberately left unwired.
+var antigravityFlatEvents = []string{"SessionStart", "PreInvocation", "Stop"}
 
 // punkAntigravityHookCommand builds the command string one of punk's
 // managed Antigravity hook entries invokes: "<punkPath> hook --from
-// antigravity --event <event> --url <serverURL>". The --event flag exists
-// because none of Antigravity's documented hook payloads carry a field
-// identifying which event fired (verified exhaustively against
-// antigravity.google/docs/hooks - see translateAntigravity's doc comment
-// in normalize.go for the full "why"); baking a distinct --event value
-// into each wired command is what lets a single generic "punk hook"
-// invocation know which event it is handling. quotePunkPath (connect.go)
-// is shared with every other agent's command-building helper so
-// isPunkManagedAntigravity's optional-quote tolerance on a later run
-// applies identically.
-func punkAntigravityHookCommand(punkPath, event, serverURL string) string {
-	return fmt.Sprintf("%s hook --from antigravity --event %s --url %s", quotePunkPath(punkPath), event, serverURL)
+// antigravity --event <event> --url <serverURL> [--ns <ns>]".
+func punkAntigravityHookCommand(punkPath, event, serverURL, ns string) string {
+	cmd := fmt.Sprintf("%s hook --from antigravity --event %s --url %s", ShellQuote(punkPath), event, ShellQuote(serverURL))
+	if ns != "" {
+		cmd += " --ns " + ShellQuote(ns)
+	}
+	return cmd
 }
 
 // isPunkManagedAntigravity reports whether cmd is a punk-generated
@@ -111,47 +95,7 @@ func punkAntigravityHookCommand(punkPath, event, serverURL string) string {
 // events) is still correctly recognized and replaced, the same way
 // isPunkManagedCursor doesn't pin --url.
 func isPunkManagedAntigravity(cmd, punkPath string) bool {
-	if idx := strings.Index(cmd, punkPath); idx >= 0 {
-		rest := cmd[idx+len(punkPath):]
-		rest = strings.TrimPrefix(rest, `"`)
-		const tok = " hook"
-		if strings.HasPrefix(rest, tok) {
-			after := rest[len(tok):]
-			const from = " --from antigravity"
-			if strings.HasPrefix(after, from) {
-				tail := after[len(from):]
-				if tail == "" {
-					return true
-				}
-				switch tail[0] {
-				case ' ', '\t':
-					return true
-				}
-			}
-		}
-	}
-
-	const marker = "punk hook --from antigravity"
-	idx := strings.Index(cmd, marker)
-	if idx < 0 {
-		return false
-	}
-	if idx != 0 {
-		switch cmd[idx-1] {
-		case '/', '\\', '"':
-		default:
-			return false
-		}
-	}
-	tail := cmd[idx+len(marker):]
-	if tail != "" {
-		switch tail[0] {
-		case ' ', '\t':
-		default:
-			return false
-		}
-	}
-	return true
+	return matchPunkCommand(cmd, punkPath, " hook", " --from antigravity")
 }
 
 // mergeAntigravityGroupEntries returns one GROUP-shape event's entry list
@@ -265,14 +209,14 @@ func isPunkManagedAntigravityFlatEntry(entry any, punkPath string) bool {
 //     ConnectClaudeCode/ConnectCursor): a `null` body normalizes to an
 //     empty map, a missing file is treated as absent (not an error), and
 //     numbers decode with json.Number so they round-trip byte-exact.
-//   - The top-level "punk" key, or one of its three managed event keys
-//     (PostToolUse, PreInvocation, Stop), holding a JSON value of the
-//     wrong shape (a string instead of an object, an object instead of an
-//     array) is refused with an error naming the offending key; the file
-//     is left completely untouched. Every OTHER top-level hook-name key
-//     (a user's own "my-linter-hook", "safety-gate", ...) is never even
-//     inspected, let alone shape-checked.
-//   - Idempotent: an existing punk-managed entry for one of the three
+//   - The top-level "punk" key, or one of its four managed event keys
+//     (PostToolUse, SessionStart, PreInvocation, Stop), holding a JSON
+//     value of the wrong shape (a string instead of an object, an object
+//     instead of an array) is refused with an error naming the offending
+//     key; the file is left completely untouched. Every OTHER top-level
+//     hook-name key (a user's own "my-linter-hook", "safety-gate", ...)
+//     is never even inspected, let alone shape-checked.
+//   - Idempotent: an existing punk-managed entry for one of the four
 //     managed events (see isPunkManagedAntigravity) is replaced in place,
 //     never duplicated; foreign entries within "punk"'s own event arrays
 //     (including hostile non-object array elements) are kept as-is. A
@@ -283,24 +227,31 @@ func isPunkManagedAntigravityFlatEntry(entry any, punkPath string) bool {
 //     rename) - shared with every other Connect* writer in this package,
 //     see connect.go's doc comment for the exact guarantees.
 func ConnectAntigravity(hooksPath, punkPath, serverURL string) (changed bool, err error) {
-	return connectAntigravity(hooksPath, punkPath, serverURL, false)
+	return ConnectAntigravityNS(hooksPath, punkPath, serverURL, "")
+}
+
+// ConnectAntigravityNS is ConnectAntigravity with a namespace override
+// baked into the generated hook commands (from punk connect --project).
+func ConnectAntigravityNS(hooksPath, punkPath, serverURL, ns string) (changed bool, err error) {
+	return connectAntigravity(hooksPath, punkPath, serverURL, ns, false)
 }
 
 // ConnectAntigravityMessaging is ConnectAntigravity plus punk hook inbox
 // entries (from punk connect antigravity --messaging) inside the same
 // punk-owned top-level key: an inbox command on PreInvocation (--mode
-// context, answered with injectSteps[].ephemeralMessage on EVERY
-// invocation while unread messages exist - unlike the capture path's
-// invocationNum==0 gate) and on Stop (--mode continue, answered with
-// decision:"continue" + reason, reason being the only message carrier
-// per antigravity.google/docs/hooks, fetched 2026-09-25). Both entries
-// bake --event into the command because Antigravity payloads do not name
-// the fired event (same workaround as punkAntigravityHookCommand).
+// context, answered with injectSteps[].systemMessage) and on Stop (--mode
+// continue, answered with decision:"continue" + reason).
 func ConnectAntigravityMessaging(hooksPath, punkPath, serverURL string) (changed bool, err error) {
-	return connectAntigravity(hooksPath, punkPath, serverURL, true)
+	return ConnectAntigravityMessagingNS(hooksPath, punkPath, serverURL, "")
 }
 
-func connectAntigravity(hooksPath, punkPath, serverURL string, messaging bool) (changed bool, err error) {
+// ConnectAntigravityMessagingNS is ConnectAntigravityMessaging with a
+// namespace override baked into both capture and inbox hook commands.
+func ConnectAntigravityMessagingNS(hooksPath, punkPath, serverURL, ns string) (changed bool, err error) {
+	return connectAntigravity(hooksPath, punkPath, serverURL, ns, true)
+}
+
+func connectAntigravity(hooksPath, punkPath, serverURL, ns string, messaging bool) (changed bool, err error) {
 	settings, existing, err := loadSettings(hooksPath)
 	if err != nil {
 		return false, err
@@ -325,7 +276,7 @@ func connectAntigravity(hooksPath, punkPath, serverURL string, messaging bool) (
 				return false, fmt.Errorf("%s.%s is not an array; refusing to modify %s", antigravityHookName, ev, hooksPath)
 			}
 		}
-		command := punkAntigravityHookCommand(punkPath, ev, serverURL)
+		command := punkAntigravityHookCommand(punkPath, ev, serverURL, ns)
 		punkEntry[ev] = mergeAntigravityGroupEntries(punkEntry[ev], punkPath, command)
 	}
 	for _, ev := range antigravityFlatEvents {
@@ -334,7 +285,7 @@ func connectAntigravity(hooksPath, punkPath, serverURL string, messaging bool) (
 				return false, fmt.Errorf("%s.%s is not an array; refusing to modify %s", antigravityHookName, ev, hooksPath)
 			}
 		}
-		command := punkAntigravityHookCommand(punkPath, ev, serverURL)
+		command := punkAntigravityHookCommand(punkPath, ev, serverURL, ns)
 		punkEntry[ev] = mergeAntigravityFlatEntries(punkEntry[ev], punkPath, command)
 	}
 	if messaging {
@@ -343,9 +294,9 @@ func connectAntigravity(hooksPath, punkPath, serverURL string, messaging bool) (
 		// (type/command/timeout) and are deduped by isPunkManagedInbox
 		// (inbox_wire.go), independent of isPunkManagedAntigravity.
 		punkEntry["PreInvocation"] = mergeInboxFlatEntries(punkEntry["PreInvocation"], punkPath, "antigravity",
-			map[string]any{"type": "command", "command": punkInboxHookCommand(punkPath, "antigravity", "context", "PreInvocation", serverURL, ""), "timeout": 10})
+			map[string]any{"type": "command", "command": punkInboxHookCommand(punkPath, "antigravity", "context", "PreInvocation", serverURL, ns), "timeout": 10})
 		punkEntry["Stop"] = mergeInboxFlatEntries(punkEntry["Stop"], punkPath, "antigravity",
-			map[string]any{"type": "command", "command": punkInboxHookCommand(punkPath, "antigravity", "continue", "Stop", serverURL, ""), "timeout": 10})
+			map[string]any{"type": "command", "command": punkInboxHookCommand(punkPath, "antigravity", "continue", "Stop", serverURL, ns), "timeout": 10})
 	}
 	settings[antigravityHookName] = punkEntry
 

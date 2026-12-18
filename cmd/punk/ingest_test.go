@@ -95,3 +95,54 @@ func TestCmdIngestPDFUnavailable(t *testing.T) {
 		t.Fatalf("failed pdf ingest wrote %d chunks: no partial successful ingest allowed", len(facts))
 	}
 }
+
+func TestSplitShellWords(t *testing.T) {
+	got, err := splitShellWords(`"/opt/my tools/pdf-extract" --flag 'arg with spaces' plain\ word`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/opt/my tools/pdf-extract", "--flag", "arg with spaces", "plain word"}
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("token %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if _, err := splitShellWords(`"/unterminated`); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+}
+
+func TestCmdIngestPDFAdapterQuotedPathWithSpaces(t *testing.T) {
+	cfg, dsn := ingestConfig(t)
+	adapterDir := filepath.Join(t.TempDir(), "my tools")
+	if err := os.MkdirAll(adapterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adapter := filepath.Join(adapterDir, "pdf adapter.sh")
+	script := "#!/bin/sh\nprintf '{\"sections\":[{\"page\":1,\"text\":\"Extracted PDF text\"}]}'\n"
+	if err := os.WriteFile(adapter, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pdf := filepath.Join(t.TempDir(), "report.pdf")
+	if err := os.WriteFile(pdf, []byte("%PDF-1.4\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error {
+		return cmdIngest([]string{
+			"--config", cfg, "--ns", "ns", "--prefix", "/docs/pdf",
+			"--pdf-adapter", `"` + adapter + `"`, pdf,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdIngest with quoted pdf-adapter failed: %v", err)
+	}
+	if !strings.Contains(out, "1 written") {
+		t.Fatalf("unexpected output: %q", out)
+	}
+	if facts := recallChunks(t, dsn, "ns", "/docs/pdf/chunk-"); len(facts) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(facts))
+	}
+}

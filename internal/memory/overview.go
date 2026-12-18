@@ -52,17 +52,16 @@ func (s *Store) NamespaceTaskStates(ctx context.Context) (map[string]TaskStateCo
 		       CASE WHEN m.key LIKE '%/status' THEN m.attributes ELSE '{}' END
 		FROM memories m
 		JOIN namespaces n ON n.id = m.namespace_id
-		JOIN (
-		    SELECT namespace_id, key, MAX(created_at) AS mc
-		    FROM memories
-		    WHERE key LIKE $1 ESCAPE '\'
-		    GROUP BY namespace_id, key
-		) latest ON latest.namespace_id = m.namespace_id
-		        AND latest.key = m.key
-		        AND latest.mc = m.created_at
-		WHERE m.action <> 'tombstone'
+		WHERE m.key LIKE $1 ESCAPE '\'
+		  AND m.action <> 'tombstone'
 		  AND (m.expiration_date IS NULL OR m.expiration_date > $2)
-		  AND (m.key NOT LIKE '/tasks/%/%' OR m.key LIKE '/tasks/%/status')`),
+		  AND (m.key NOT LIKE '/tasks/%/%' OR m.key LIKE '/tasks/%/status')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories m2
+		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		        AND m2.created_at >= m.created_at
+		        AND (m2.created_at > m.created_at OR m2.id > m.id)
+		  )`),
 		likePrefix("/tasks/"), store.TimeToDB(s.now()))
 	if err != nil {
 		return nil, fmt.Errorf("namespace task states: %w", err)
@@ -158,9 +157,10 @@ func (s *Store) RecentFacts(ctx context.Context, ns string, limit, offset int, i
 		WHERE m.namespace_id = $1 AND m.action <> 'tombstone'
 		  AND (m.expiration_date IS NULL OR m.expiration_date > $2)
 		  AND ($3 = 1 OR m.key NOT LIKE $4 ESCAPE '\')
-		  AND m.created_at = (
-		      SELECT MAX(m2.created_at) FROM memories m2
-		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key)
+		  AND m.id = (
+		      SELECT m2.id FROM memories m2
+		      WHERE m2.namespace_id = m.namespace_id AND m2.key = m.key
+		      ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1)
 		ORDER BY m.created_at DESC, m.key
 		LIMIT $6 OFFSET $7`),
 		nsID, store.TimeToDB(s.now()), boolInt(includeSessions), likePrefix(sessionKeyPrefix),

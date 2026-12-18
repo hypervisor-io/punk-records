@@ -55,7 +55,6 @@ import (
 var toolPermissionInventory = map[string]authz.Op{
 	// global surfaces
 	"whoami":             "",
-	"submit_task":        "",
 	"get_task":           "",
 	"list_agents":        "",
 	"delegate":           "",
@@ -98,6 +97,7 @@ var toolPermissionInventory = map[string]authz.Op{
 	"join":              authz.OpWrite, // register+bind gate; the peer listing additionally rides the read grant (join.go)
 	"send_message":      authz.OpWrite,
 	"ack_messages":      authz.OpWrite,
+	"submit_task":       authz.OpWrite, // also requires OpRead on task.Source (server.go)
 }
 
 // resourcePermissionInventory classifies the subscribable resource
@@ -175,6 +175,7 @@ func mcpAuthzRigNew(t *testing.T, enforce bool, configure ...func(*mcp.Server)) 
 		keys.SetAuthorizer(az)
 	}
 	apiSrv := api.New(slog.New(slog.DiscardHandler), api.Deps{Memory: mem, Keys: keys})
+	t.Cleanup(apiSrv.Close)
 	apiSrv.MountMCP(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	ts := httptest.NewServer(apiSrv.Router())
 	t.Cleanup(ts.Close)
@@ -257,6 +258,9 @@ func call(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any)
 
 // bAttempt is one inventory entry's namespace-B attempt.
 func bAttempt(name string) map[string]any {
+	if name == "submit_task" {
+		return map[string]any{"source": "ns-b"}
+	}
 	base := map[string]any{"namespace": "ns-b"}
 	switch name {
 	case "search", "triplet_search", "unified_search", "search_skills":
@@ -382,7 +386,6 @@ func TestToolInventoryEnforcedOverHTTP(t *testing.T) {
 		"whoami":             {},
 		"list_agents":        {},
 		"get_task":           {"id": "nope"},
-		"submit_task":        {"source": "a02"},
 		"delegate":           {"remote": "nope", "text": "x"},
 		"list_agent_regions": {"agent": "alice"},
 	}
@@ -393,6 +396,9 @@ func TestToolInventoryEnforcedOverHTTP(t *testing.T) {
 		}
 	}
 	// positive controls on the granted namespace
+	if out, denied, err := call(t, cs, "submit_task", map[string]any{"source": "ns-a"}); denied || err {
+		t.Fatalf("submit_task on granted ns-a: denied=%v err=%v out=%s", denied, err, out)
+	}
 	if out, denied, err := call(t, cs, "remember", map[string]any{"namespace": "ns-a", "key": "/k", "body": "v"}); denied || err {
 		t.Fatalf("remember on granted ns-a: denied=%v err=%v out=%s", denied, err, out)
 	}

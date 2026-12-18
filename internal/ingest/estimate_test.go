@@ -163,11 +163,10 @@ func inputTotals(texts []string) (bytes, tokens int) {
 	return bytes, tokens
 }
 
-// chunkBodyCounts maps each stored chunk body under prefix to the number of
-// live chunks carrying it: that body is the exact text the deferred
-// embed_link stage sends, because memory.enrichKey backfills from
-// facts[self].Body alone and never from the keyed write-path text.
-func chunkBodyCounts(t *testing.T, s *memory.Store, prefix string) map[string]int {
+// chunkKeyedInputCounts maps each stored chunk's keyed embedding input
+// ("key: " + key + "\n" + body) under prefix to its count: that matches
+// memory.embedText used by both write-time embedding and memory.enrichKey.
+func chunkKeyedInputCounts(t *testing.T, s *memory.Store, prefix string) map[string]int {
 	t.Helper()
 	facts, err := s.Recall(context.Background(), "ns", prefix, 0)
 	if err != nil {
@@ -175,7 +174,7 @@ func chunkBodyCounts(t *testing.T, s *memory.Store, prefix string) map[string]in
 	}
 	out := make(map[string]int, len(facts))
 	for _, f := range facts {
-		out[f.Body]++
+		out["key: "+f.Key+"\n"+f.Body]++
 	}
 	return out
 }
@@ -1051,12 +1050,12 @@ func TestEstimateWriteEmbeddingFollowsStoreWiring(t *testing.T) {
 			t.Fatalf("the real embed_link stage sent %d embedding inputs, want the %d model calls the preview predicted",
 				len(sent), el.ModelCalls)
 		}
-		bodies := chunkBodyCounts(t, s, "/docs/rb")
+		keyed := chunkKeyedInputCounts(t, s, "/docs/rb")
 		for _, text := range sent {
-			if bodies[text] == 0 {
-				t.Fatalf("the real embed_link stage sent %q, which is no stored chunk body: memory.enrichKey embeds facts[self].Body alone, so the forecast must be sized over bodies", text)
+			if keyed[text] == 0 {
+				t.Fatalf("the real embed_link stage sent %q, which is no stored chunk's keyed embed input", text)
 			}
-			bodies[text]--
+			keyed[text]--
 		}
 		gotBytes, gotTokens := inputTotals(sent)
 		if gotBytes != el.InputBytes {
@@ -1066,8 +1065,8 @@ func TestEstimateWriteEmbeddingFollowsStoreWiring(t *testing.T) {
 			t.Fatalf("embed_link stage forecasts ~%d prompt tokens, but bytes/4 over the real input is %d",
 				el.EstimatedPromptTokens, gotTokens)
 		}
-		if gotBytes == est.EmbedInputBytes {
-			t.Fatalf("the real deferred input (%d bytes) equals the keyed write-time input: the two shapes must be priced separately", gotBytes)
+		if gotBytes != est.EmbedInputBytes {
+			t.Fatalf("the real deferred input (%d bytes) != keyed write-time input (%d bytes): both must use embedText(key, body)", gotBytes, est.EmbedInputBytes)
 		}
 		if n := embeddedChunkCount(t, db, "/docs/rb"); n != el.ModelCalls {
 			t.Fatalf("the real embed_link stage left %d chunks embedded, want the %d calls it was forecast to make", n, el.ModelCalls)

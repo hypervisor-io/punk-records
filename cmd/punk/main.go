@@ -70,6 +70,7 @@ func main() {
 const usage = `punk - shared brain + coordination layer for domain agents
 
 Usage:
+  punk      demo      try two scripted agents in a temporary SQLite database (no setup)
   punk      serve     start the coordinator (HTTP API, MCP, agent runtime)
   punk      brain     open or serve the brain view (brain [--server URL] [--open] | brain serve [serve flags])
   punk      migrate   run database migrations (up|down|status)
@@ -96,6 +97,7 @@ Usage:
                       --report <path> writes the versioned baseline+ablation report (run manifests, per-query rankings) for --file scenarios
   punk      export    write a namespace's memory history as JSONL to stdout
   punk      import    read a JSONL export from stdin into a namespace
+  punk      verify    check a memory transfer (--ns NAME [--config FILE] < export.jsonl) or a SQLite backup (--backup FILE)
   punk      ingest    load a document file or explicit URL into memory with source provenance (ingest --ns NS --prefix P [flags] <file>)
                       loaders: text, markdown, html, incident-json; pdf via an external adapter (--pdf-adapter, docs/CONFIG.md#document-ingest)
                       --dry-run previews the writes and enrichment work an ingest would create (tokens, model calls, cost) and changes nothing
@@ -104,12 +106,13 @@ Usage:
   punk      hook      run as an agent hook: forward stdin payload, inject context on SessionStart (--url URL, --from AGENT)
                       URL: --url, PUNK_URL, saved credentials, localhost; key: PUNK_API_KEY or matching saved credentials
                       --from defaults to Claude Code passthrough; --from cursor translates Cursor's native hook payload
-                      --from antigravity requires --event PostToolUse|PreInvocation|Stop (Antigravity's own hook payloads carry no event name)
+                      --from antigravity uses hookEventName or an explicit --event SessionStart|PreInvocation|PostToolUse|Stop
                       --from copilot translates GitHub Copilot CLI's native hook payload (self-identifies its event; SessionStart injects via Copilot's own additionalContext shape)
                       --from hermes translates Hermes Agent's native shell-hook payload (self-identifies its event; first-turn pre_llm_call injects via Hermes' own {"context":...} shape)
                       hook inbox --client NAME --mode context|continue|wait [--wait-seconds N] [--messaging]: deliver agent messages (opt-in PUNK_MESSAGING=1, docs/agent-messaging.md)
-  punk      connect   wire punk as agent memory (connect claude-code|cursor|opencode|pi|antigravity|copilot|hermes|openclaw|codex|cline [--project] [--url URL])
-  punk      doctor    check one client's punk connection, one PASS/FAIL/WARN line per check (doctor hermes [--config path] [--url URL]); exits non-zero on any FAIL
+  punk      connect   wire punk as agent memory (connect claude-code|cursor|opencode|pi|antigravity|copilot|hermes|openclaw|codex|cline [--project] [--url URL] [--verify])
+                      connect verify [--url URL] [--messaging] checks the server alone
+  punk      doctor    check a connected client (doctor CLIENT [--project | --config PATH] [--url URL] [--messaging])
   punk      skill     punk usage skill in the agent's skill directory (skill install|print|paths --agent NAME [--project] [--url URL] [--ns NS])
   punk      --version print version
 `
@@ -123,6 +126,8 @@ func run(args []string) error {
 	case "--version", "-v", "version":
 		fmt.Println("punk", version)
 		return nil
+	case "demo":
+		return cmdDemo(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
 	case "brain":
@@ -133,6 +138,8 @@ func run(args []string) error {
 		return cmdValidate(args[1:])
 	case "export":
 		return cmdExport(args[1:])
+	case "verify":
+		return cmdVerify(args[1:])
 	case "import":
 		return cmdImport(args[1:])
 	case "ingest":
@@ -745,14 +752,9 @@ func cmdServe(args []string) error {
 		profiles[name] = llm.Profile{BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv, Model: p.Model}
 	}
 	llmMgr := llm.NewManager(cfg.AI.Enabled, profiles, db, nil)
-	prices, err := llm.LoadPrices(cfg.Budgets.PriceTablePath)
-	if err != nil {
-		return fmt.Errorf("price table: %w", err)
+	if err := attachPriceTable(llmMgr, cfg, log); err != nil {
+		return err
 	}
-	if prices.Stale(time.Now(), 60*24*time.Hour) {
-		log.Warn("price table is stale; costs will drift", "as_of", prices.AsOf)
-	}
-	llmMgr.Prices = prices
 
 	pool := mcpclient.NewPool(log)
 	connectCtx, cancelConnect := context.WithTimeout(context.Background(), 30*time.Second)
@@ -760,6 +762,7 @@ func cmdServe(args []string) error {
 	cancelConnect()
 
 	props := policy.NewProposals(db, nil)
+	props.SetMaxAge(time.Duration(cfg.Proposals.ExpireAfterHours) * time.Hour)
 	runtime := agent.New(ledger, reg, mem, llmMgr, pool, log)
 	runtime.Props = props
 	runtime.DailySpend = func(ctx context.Context, agentName string) (int64, error) {
@@ -1414,12 +1417,7 @@ func cmdImport(args []string) error {
 		return err
 	}
 	defer closeDB()
-	imported, skipped, blocked, err := mem.ImportJSONL(context.Background(), *ns, os.Stdin)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("imported %d, skipped %d, blocked %d\n", imported, skipped, blocked)
-	return nil
+	return importMemoryJSONL(context.Background(), mem, *ns, os.Stdin, os.Stdout, os.Stderr)
 }
 
 // cmdIngest loads one document file (or an explicit --url fetch) into
@@ -1479,7 +1477,11 @@ func cmdIngest(args []string) error {
 		spec.Path = pos[0]
 	}
 	if *pdfAdapter != "" {
-		spec.PDFAdapter = strings.Fields(*pdfAdapter)
+		parts, err := splitShellWords(*pdfAdapter)
+		if err != nil {
+			return fmt.Errorf("ingest: --pdf-adapter: %w", err)
+		}
+		spec.PDFAdapter = parts
 	}
 	if *allowAdapter && !*dryRun {
 		return errors.New("ingest: --allow-adapter only applies to --dry-run")
@@ -1566,7 +1568,7 @@ func printIngestEstimate(ctx context.Context, cfg *config.Config, mem *memory.St
 			estimateModel(est.Embedding.Model), est.Embedding.Calls, est.Embedding.InputBytes,
 			est.Embedding.EstimatedPromptTokens, estimateCost(est.Embedding.Cost))
 	} else if estimateHasStage(est, memory.StageEmbedLink) {
-		fmt.Printf("  write-time embedding: none - no embedder is wired on this store, so the writer stores every chunk unembedded; the %s stage below predicts the %d embedding call(s) the configured server makes over the stored bodies when it drains the outbox\n",
+		fmt.Printf("  write-time embedding: none - no embedder is wired on this store, so the writer stores every chunk unembedded; the %s stage below predicts the %d embedding call(s) the configured server makes over the chunk keys and stored bodies when it drains the outbox\n",
 			memory.StageEmbedLink, est.Changed)
 	} else {
 		fmt.Println("  write-time embedding: none - no embedder is wired on this store, and no embed_link stage is configured to embed later")
@@ -1928,7 +1930,7 @@ func cmdBackup(args []string) error {
 	if err := db.BackupSQLite(context.Background(), *out); err != nil {
 		return err
 	}
-	fmt.Printf("snapshot written to %s (specs live in git; that is the whole state)\n", *out)
+	fmt.Printf("snapshot verified and written to %s\n", *out)
 	return nil
 }
 
@@ -2106,12 +2108,13 @@ func cmdConsolidate(args []string) error {
 	for n, mode := range cfg.Memory.DefensePolicies {
 		mem.SetDefensePolicy(n, mode)
 	}
-	if cfg.AI.Embeddings.Model != "" {
-		mem.SetEmbedder(&memory.OllamaEmbedder{
-			BaseURL: cfg.AI.Embeddings.BaseURL,
-			Model:   cfg.AI.Embeddings.Model,
-			D:       cfg.AI.Embeddings.Dims,
-		})
+	emb, err := newEmbedder(context.Background(), cfg, log)
+	if err != nil {
+		return err
+	}
+	if emb != nil {
+		mem.SetEmbedder(emb)
+		mem.SetEmbedMaxTokens(cfg.AI.Embeddings.MaxInputTokens)
 	}
 	mem.SetIVFConfig(cfg.Memory.IVFNprobe, cfg.Memory.IVFMinFacts)
 
@@ -2124,6 +2127,9 @@ func cmdConsolidate(args []string) error {
 			profiles[name] = llm.Profile{BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv, Model: p.Model}
 		}
 		llmMgr := llm.NewManager(cfg.AI.Enabled, profiles, db, nil)
+		if err := attachPriceTable(llmMgr, cfg, log); err != nil {
+			return err
+		}
 		if obsClient, err := llmMgr.Client("default"); err == nil {
 			observer = &obsSummarizer{client: obsClient, log: log}
 			judge = &mergeJudge{client: obsClient, log: log}
@@ -2231,7 +2237,11 @@ func cmdReplay(args []string) error {
 	for name, p := range cfg.AI.Profiles {
 		profiles[name] = llm.Profile{BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv, Model: p.Model}
 	}
-	client, err := llm.NewManager(true, profiles, db, nil).Client("default")
+	llmMgr := llm.NewManager(true, profiles, db, nil)
+	if err := attachPriceTable(llmMgr, cfg, log); err != nil {
+		return err
+	}
+	client, err := llmMgr.Client("default")
 	if err != nil {
 		return err
 	}
@@ -2413,7 +2423,11 @@ func cmdSkills(args []string) error {
 	for name, p := range cfg.AI.Profiles {
 		profiles[name] = llm.Profile{BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv, Model: p.Model}
 	}
-	client, err := llm.NewManager(true, profiles, db, nil).Client("default")
+	llmMgr := llm.NewManager(true, profiles, db, nil)
+	if err := attachPriceTable(llmMgr, cfg, nil); err != nil {
+		return err
+	}
+	client, err := llmMgr.Client("default")
 	if err != nil {
 		return err
 	}
@@ -2614,6 +2628,9 @@ func cmdITBench(args []string) error {
 		profiles[name] = llm.Profile{BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv, Model: p.Model}
 	}
 	llmMgr := llm.NewManager(cfg.AI.Enabled, profiles, db, nil)
+	if err := attachPriceTable(llmMgr, cfg, log); err != nil {
+		return err
+	}
 	deps := itbench.Deps{Ledger: ledger, Reg: reg, LLM: llmMgr, Agent: *agentName, Log: log}
 
 	scns, err := itbench.LoadDir(*dir)
@@ -2994,7 +3011,7 @@ func cmdHook(args []string) error {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	urlFlag := fs.String("url", "", "punk-records base URL (default $PUNK_URL, saved credentials, or http://localhost:9090)")
 	from := fs.String("from", "", "source agent the stdin payload is native to (default empty = Claude Code passthrough; e.g. \"cursor\")")
-	event := fs.String("event", "", "hook event name, required for agents whose native payload doesn't self-identify it (currently only antigravity: PostToolUse, PreInvocation, or Stop - see hookcli.ConnectAntigravity)")
+	event := fs.String("event", "", "override Antigravity hookEventName (SessionStart, PreInvocation, PostToolUse, Stop)")
 	nsFlag := fs.String("ns", "", "namespace override (written by punk connect --project)")
 	clineMessaging := fs.Bool("messaging", false, "enable composed inbox delivery for --from cline")
 	if err := fs.Parse(args); err != nil {
@@ -3008,13 +3025,7 @@ func cmdHook(args []string) error {
 		fmt.Fprintln(os.Stderr, "punk hook:", err)
 		return nil
 	}
-	// Antigravity CLI's hook payloads carry no field identifying which
-	// event fired (see hookcli.RunFromAntigravity's doc comment), so
-	// ConnectAntigravity wires a distinct "punk hook --from antigravity
-	// --event <Name>" command per event and this dispatch routes to a
-	// dedicated entry point that already knows the event, rather than
-	// through RunFrom's shared registry dispatch (which only ever reads
-	// the event out of the payload itself).
+	// Preserve explicit event names for existing Antigravity installations.
 	if strings.EqualFold(*from, "antigravity") {
 		return hookcli.RunFromAntigravity(*event, os.Stdin, baseURL, apiKey, os.Stdout, os.Stderr)
 	}
@@ -3054,7 +3065,7 @@ func cmdHookInbox(args []string) error {
 	client := fs.String("client", "", "client whose native hook payload is on stdin (claude-code, codex, cursor, copilot, antigravity, cline, hermes)")
 	mode := fs.String("mode", "context", "context | continue | wait")
 	wait := fs.Int("wait-seconds", 60, "wait mode bound in seconds (max 300)")
-	event := fs.String("event", "", "hook event name for clients whose payload does not name it (antigravity)")
+	event := fs.String("event", "", "override Antigravity hookEventName (PreInvocation, Stop)")
 	nsFlag := fs.String("ns", "", "namespace override (else $PUNK_NAMESPACE, else derived from the payload cwd)")
 	messaging := fs.Bool("messaging", false, "enable delivery without PUNK_MESSAGING=1 (PUNK_MESSAGING=0 still disables)")
 	fs.SetOutput(os.Stderr)
@@ -3091,13 +3102,8 @@ func cmdHookInbox(args []string) error {
 // file for the pi coding agent (see hookcli.ConnectPi and cmdConnectPi's
 // own doc comment) - both opencode and pi have no punk-binary-invoking
 // hook config to merge; the written file IS the whole integration.
-// "antigravity" merges punk's hook entries into an Antigravity CLI
-// hooks.json (see hookcli.ConnectAntigravity and cmdConnectAntigravity's
-// own doc comment) - a punk-binary-invoking hooks.json merge like
-// claude-code/cursor, not a self-contained file like opencode/pi, but
-// with a different merge granularity (see ConnectAntigravity's own doc
-// comment) and no UserPromptSubmit capture at all (Antigravity's hook
-// payloads never carry prompt text - see hookcli's translateAntigravity).
+// "antigravity" merges the capture hooks into hooks.json and registers
+// MCP in mcp_config.json. PreInvocation captures the first input of a turn.
 // "copilot" merges punk's hook entries into a GitHub Copilot CLI hooks
 // file (see hookcli.ConnectCopilot and cmdConnectCopilot's own doc
 // comment) - a punk-binary-invoking merge like claude-code/cursor/
@@ -3122,16 +3128,30 @@ func cmdConnect(args []string) error {
 	}
 	target := args[0]
 	if target == "verify" {
-		return cmdConnectVerify(args[1:])
+		if err := cmdConnectVerify(args[1:]); err != nil {
+			return verificationFailure(err)
+		}
+		return nil
 	}
 	rest, urlFlag, shellEnv := connectShellEnvArgs(args[1:])
 	if err := cmdConnectTarget(target, rest); err != nil {
-		return err
+		if errors.Is(err, errVerification) || errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return fmt.Errorf("connect %s setup failed: %w", target, err)
 	}
 	if shellEnv {
 		writeShellEnvForCommand(urlFlag)
 	}
 	return nil
+}
+
+// Keep a failed post-install check distinct from a failed setup. At
+// verification time client files have already been written.
+var errVerification = errors.New("verification failed")
+
+func verificationFailure(err error) error {
+	return fmt.Errorf("%w: %w", errVerification, err)
 }
 
 // connectShellEnvArgs takes --no-shell-env out of a connect target's
@@ -3229,6 +3249,7 @@ func cmdConnectVerify(args []string) error {
 	fs := flag.NewFlagSet("connect verify", flag.ContinueOnError)
 	urlFlag := fs.String("url", "", "punk-records server URL (default $PUNK_URL, the credentials file from 'punk login', or http://localhost:9090)")
 	nsFlag := fs.String("ns", "", "namespace pin the MCP entry carries (X-Punk-Namespace), as written by punk connect --project")
+	messaging := fs.Bool("messaging", false, "require the server to advertise MCP messaging tools")
 	hookNSFlag := fs.String("hook-ns", "", "namespace pin the hook command carries (--ns), as written by punk connect --project")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -3237,65 +3258,17 @@ func cmdConnectVerify(args []string) error {
 	if err != nil {
 		return err
 	}
-	sides := verifySides{
-		hook: verifySide{ns: *hookNSFlag, known: *hookNSFlag != "", assumed: true, from: "--hook-ns"},
-		mcp:  verifySide{ns: *nsFlag, known: true, assumed: true, from: "--ns"},
-	}
-	if *hookNSFlag == "" {
-		sides.hook.from = "no --hook-ns given, and standalone verify cannot inspect the installed hook config"
-	}
-	return printVerify(context.Background(), serverURL, apiKey, sides)
+	return printVerify(context.Background(), serverURL, apiKey, verifyOptions{
+		hookNS: *hookNSFlag, mcpNS: *nsFlag, messaging: *messaging,
+	})
 }
 
-// verifySide is one side of the connection verify compares: the
-// namespace pin it carries ("" = unpinned, the namespace derives from
-// the hook payload's cwd or the client's advertised roots) and where
-// that value came from. known is false when the side's installed config
-// could not be inspected (nothing installed, an unreadable file, or a
-// client verify cannot inspect) - verify never invents a pin for an
-// unknown side. assumed marks a value supplied on the command line
-// rather than one read from the installed config, so the result is
-// labeled an assumption, not proof. from names the origin: a config
-// file, a flag, or - when known is false - the reason the side is
-// unknown.
-type verifySide struct {
-	ns      string
-	known   bool
-	assumed bool
-	from    string
-}
-
-// verifySides pairs the hook (capture) side with the MCP (retrieval)
-// side printVerify compares.
-type verifySides struct{ hook, mcp verifySide }
-
-// pinOrUnpinned renders a side's pin for verify output.
-func pinOrUnpinned(ns string) string {
-	if ns == "" {
-		return "unpinned"
-	}
-	return ns
-}
-
-// connectVerifySides builds the verify sides for a connect command that
-// installed the connection itself: each side carries the pin this
-// invocation wrote, with the file it was written to as the origin. A
-// side skipped by a --no-* flag is left unknown - whatever a previous
-// invocation installed was not inspected, so verify must not invent its
-// pin.
-func connectVerifySides(hookNS, hooksFrom string, noHooks bool, mcpNS, mcpFrom string, noMCP bool) verifySides {
-	var s verifySides
-	if noHooks {
-		s.hook = verifySide{from: "--no-hooks left the hook config untouched and it was not inspected"}
-	} else {
-		s.hook = verifySide{ns: hookNS, known: true, from: hooksFrom}
-	}
-	if noMCP {
-		s.mcp = verifySide{from: "--no-mcp left the MCP entry untouched and it was not inspected"}
-	} else {
-		s.mcp = verifySide{ns: mcpNS, known: true, from: mcpFrom}
-	}
-	return s
+// For non-Codex clients these are the settings requested in this invocation.
+// They are not a readback of effective client configuration.
+type verifyOptions struct {
+	client                    string // empty for a standalone server probe
+	hookNS, mcpNS, hooksPath  string
+	noMCP, messaging, project bool
 }
 
 // codexVerifyScopes enumerates the installed Codex configuration verify
@@ -3378,7 +3351,7 @@ func codexAuthProblem(entry *hookcli.CodexMCPEffective, apiKey string) string {
 // instead. Secrets are never printed - env var names yes, values no. A
 // namespace mismatch is reported, not failed: the session works, the
 // memories just land where the agent cannot see them.
-func printCodexVerify(ctx context.Context, serverURL, apiKey string, hookScopes []hookcli.CodexHookScope, mcpScopes []hookcli.CodexMCPScope) error {
+func printCodexVerify(ctx context.Context, serverURL, apiKey string, hookScopes []hookcli.CodexHookScope, mcpScopes []hookcli.CodexMCPScope, messaging bool) error {
 	cwd, _ := os.Getwd()
 	probeEndpoint := serverURL + "/mcp?toolset=agent"
 
@@ -3396,6 +3369,7 @@ func printCodexVerify(ctx context.Context, serverURL, apiKey string, hookScopes 
 	var hookFiles []string
 	for _, sc := range hookScopes {
 		hookFiles = append(hookFiles, sc.File)
+		messaging = messaging || sc.Messaging
 		if sc.Err != nil {
 			addProblem(fmt.Sprintf("the hook side is unknown (could not inspect %s: %v)", sc.File, sc.Err))
 			continue
@@ -3458,12 +3432,9 @@ func printCodexVerify(ctx context.Context, serverURL, apiKey string, hookScopes 
 	if err != nil {
 		return err
 	}
-	rep := al.Roots
-	instructions := "no"
-	if rep.Instructions {
-		instructions = "yes"
+	if err := printMCPProbe(al, messaging); err != nil {
+		return err
 	}
-	fmt.Printf("punk: verified: %d tools, namespace %s (%s), instructions %s\n", len(rep.Tools), rep.Namespace, rep.Source, instructions)
 	if al.Mismatch() {
 		for _, w := range al.Warnings() {
 			fmt.Println("punk: warning - " + w)
@@ -3496,65 +3467,95 @@ func connectVerifyAPIKey(apiKey, apiKeyEnv string) (string, error) {
 	return selected, nil
 }
 
-func printConnectVerify(ctx context.Context, serverURL, apiKey, apiKeyEnv string, sides verifySides) error {
+func printConnectVerify(ctx context.Context, serverURL, apiKey, apiKeyEnv string, opts verifyOptions) error {
+	if opts.noMCP {
+		// There is no newly configured MCP credential to select.
+		apiKeyEnv = ""
+	} else if opts.project && opts.client != "cline" && apiKey != "" && apiKeyEnv == "" {
+		// Project entries reference this variable even for saved credentials.
+		apiKeyEnv = "PUNK_API_KEY"
+	}
 	selected, err := connectVerifyAPIKey(apiKey, apiKeyEnv)
 	if err != nil {
-		return err
+		return verificationFailure(err)
 	}
-	return printVerify(ctx, serverURL, selected, sides)
+	if opts.hooksPath != "" && !opts.messaging {
+		opts.messaging, err = hookcli.InstalledInbox(opts.client, opts.hooksPath, serverURL)
+		if err != nil {
+			return verificationFailure(err)
+		}
+	}
+	if err := printVerify(ctx, serverURL, selected, opts); err != nil {
+		return verificationFailure(err)
+	}
+	return nil
 }
 
-// printVerify proves an MCP session to the server works and - only when
-// both sides of the connection are known - that the namespace the hooks
-// capture into for the current directory is the one MCP sessions
-// resolve. A side read from the installed client config counts as
-// inspected; a side supplied on the command line is labeled an
-// assumption; an unknown side makes verify report the alignment as
-// unverified rather than inventing a pin. A namespace mismatch is
-// reported, not failed: the session works, the memories just land where
-// the agent cannot see them.
-func printVerify(ctx context.Context, serverURL, apiKey string, sides verifySides) error {
-	cwd, _ := os.Getwd()
-	hookNS, mcpNS := "", ""
-	if sides.hook.known {
-		hookNS = sides.hook.ns
+// Only report success for capabilities the server actually advertised.
+// This does not exercise a running client's inbox or wake transport.
+func printMCPProbe(al hookcli.NamespaceAlignment, messaging bool) error {
+	if messaging {
+		tools, err := hookcli.CheckMessagingTools(al.Roots.Tools)
+		if err != nil {
+			return err
+		}
+		if _, err := hookcli.CheckMessagingTools(al.NoRoots.Tools); err != nil {
+			return fmt.Errorf("connect verify without workspace roots: %w", err)
+		}
+		fmt.Printf("punk: server advertises %s. Client delivery was not tested.\n", tools)
 	}
-	if sides.mcp.known {
-		mcpNS = sides.mcp.ns
-	}
-	al, err := hookcli.CheckNamespaceAlignment(ctx, serverURL+"/mcp?toolset=agent", apiKey, cwd, hookNS, mcpNS)
+	fmt.Printf("punk: MCP probe reached %d tools. Namespace with workspace roots %s (%s), without roots %s (%s). Server instructions present %t.\n",
+		len(al.Roots.Tools), al.Roots.Namespace, al.Roots.Source, al.NoRoots.Namespace, al.NoRoots.Source, al.Roots.Instructions)
+	return nil
+}
+
+// Only the Codex connector inspects layered configuration. Other clients
+// can use different launch environments and may or may not supply roots.
+func printVerify(ctx context.Context, serverURL, apiKey string, opts verifyOptions) error {
+	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	rep := al.Roots
-	instructions := "no"
-	if rep.Instructions {
-		instructions = "yes"
+	if opts.noMCP {
+		opts.mcpNS = ""
 	}
-	fmt.Printf("punk: verified: %d tools, namespace %s (%s), instructions %s\n", len(rep.Tools), rep.Namespace, rep.Source, instructions)
-	var unknown []string
-	if !sides.hook.known {
-		unknown = append(unknown, "the hook side is unknown ("+sides.hook.from+")")
+	al, err := hookcli.CheckNamespaceAlignment(ctx, serverURL+"/mcp?toolset=agent", apiKey, cwd, opts.hookNS, opts.mcpNS)
+	if err != nil {
+		return err
 	}
-	if !sides.mcp.known {
-		unknown = append(unknown, "the MCP side is unknown ("+sides.mcp.from+")")
+	if err := printMCPProbe(al, opts.messaging); err != nil {
+		return err
 	}
-	if len(unknown) > 0 {
-		fmt.Printf("punk: namespace alignment not verified: %s; verify compares only pins it inspected or was handed, it never assumes one\n", strings.Join(unknown, " and "))
-		return nil
+	if opts.client == "" {
+		fmt.Println("punk: standalone probe only. Installed client configuration was not inspected.")
+		if opts.hookNS == "" {
+			fmt.Println("punk: namespace alignment not verified without --hook-ns.")
+			return nil
+		}
+	} else {
+		scope := ""
+		if opts.project {
+			scope = " --project"
+		}
+		fmt.Printf("punk: this probe uses the requested settings. Check the installation with `punk doctor %s%s` and call whoami in the running client.\n", opts.client, scope)
+		if opts.noMCP {
+			fmt.Println("punk: namespace alignment not verified. --no-mcp left any existing MCP entry untouched and it was not inspected.")
+			return nil
+		}
 	}
 	if al.Mismatch() {
-		for _, w := range al.Warnings() {
-			fmt.Println("punk: warning - " + w)
+		// These connectors pin both capture and MCP with --project.
+		switch opts.client {
+		case "antigravity", "claude-code", "cursor":
+			for _, w := range al.WarningsFor(opts.client) {
+				fmt.Println("punk: warning -", w)
+			}
+			return nil
 		}
-		return nil
+		fmt.Printf("punk: warning - expected capture namespace %s differs from at least one MCP result. Check whoami and pass namespace %s explicitly for retrieval if needed.\n", al.Capture, al.Capture)
+	} else {
+		fmt.Printf("punk: namespace alignment ok for the supplied settings (%s).\n", al.Capture)
 	}
-	if sides.hook.assumed || sides.mcp.assumed {
-		fmt.Printf("punk: namespace alignment ok for the supplied pins (hook %s via %s, MCP %s via %s); the installed client config was not inspected, so this proves the supplied pins agree, not what is installed\n",
-			pinOrUnpinned(sides.hook.ns), sides.hook.from, pinOrUnpinned(sides.mcp.ns), sides.mcp.from)
-		return nil
-	}
-	fmt.Printf("punk: namespace alignment ok: hooks and MCP sessions both resolve %s\n", al.Capture)
 	return nil
 }
 
@@ -3564,7 +3565,7 @@ func cmdConnectClaudeCode(args []string) error {
 	urlFlag := fs.String("url", "", "punk-records server URL (default $PUNK_URL, the credentials file from 'punk login', or http://localhost:9090)")
 	noMCP := fs.Bool("no-mcp", false, "only wire hooks; do not register the MCP server or its permission rule")
 	force := fs.Bool("force", false, "replace an mcpServers.punk entry punk did not write")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
@@ -3676,7 +3677,7 @@ func cmdConnectClaudeCode(args []string) error {
 		fmt.Println("punk: restart Claude Code or start a new session to pick up the MCP server")
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides(projNS, settingsPath, false, projNS, mcpPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "claude-code", hooksPath: settingsPath, hookNS: projNS, mcpNS: projNS, project: *project, messaging: *messaging || *wake, noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -3766,7 +3767,7 @@ func cmdConnectCursor(args []string) error {
 	urlFlag := fs.String("url", "", "punk-records server URL (default $PUNK_URL, the credentials file from 'punk login', or http://localhost:9090)")
 	noMCP := fs.Bool("no-mcp", false, "only wire hooks; do not register the MCP server")
 	force := fs.Bool("force", false, "replace an mcpServers.punk entry punk did not write")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
@@ -3870,18 +3871,9 @@ func cmdConnectCursor(args []string) error {
 		}
 		fmt.Printf("punk: MCP server entry in %s (%s)\n", mcpPath, changedWord(mcpChanged))
 		fmt.Println("punk: restart Cursor or start a new session to pick up the MCP server")
-		if *verify {
-			if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides(projNS, hooksPath, false, projNS, mcpPath, *noMCP)); err != nil {
-				return err
-			}
-		}
-		if !*noSkill {
-			installSkillFor("cursor", *project, serverURL, projNS, *messaging)
-		}
-		return nil
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides(projNS, hooksPath, false, projNS, mcpPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "cursor", hooksPath: hooksPath, hookNS: projNS, mcpNS: projNS, project: *project, messaging: *messaging, noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -3937,15 +3929,7 @@ punk: once an API key exists (punk apikey create --name ...), add a "headers": {
 // `opencode mcp list`), not from ~/.config itself - v1.3.1 wrote the
 // global MCP entry one directory too high.
 func openCodePaths(project bool, xdgConfigHome, home string) (pluginPath, configPath string) {
-	if project {
-		return filepath.Join(".opencode", "plugins", "punk-memory.js"), "opencode.json"
-	}
-	base := xdgConfigHome
-	if base == "" {
-		base = filepath.Join(home, ".config")
-	}
-	dir := filepath.Join(base, "opencode")
-	return filepath.Join(dir, "plugins", "punk-memory.js"), filepath.Join(dir, "opencode.json")
+	return hookcli.OpenCodePaths(project, xdgConfigHome, home)
 }
 
 func cmdConnectOpenCode(args []string) error {
@@ -3954,7 +3938,7 @@ func cmdConnectOpenCode(args []string) error {
 	urlFlag := fs.String("url", "", "punk-records server URL (default $PUNK_URL, the credentials file from 'punk login', or http://localhost:9090)")
 	noMCP := fs.Bool("no-mcp", false, "only install the plugin; do not register the MCP server")
 	force := fs.Bool("force", false, "replace an mcp.punk entry punk did not write")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills, or the punk command files")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer {env:NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
@@ -4036,7 +4020,7 @@ func cmdConnectOpenCode(args []string) error {
 		}
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides("", pluginPath, false, "", configPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "opencode", project: *project, messaging: msgOn || os.Getenv("PUNK_MESSAGING") == "1", noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -4145,9 +4129,13 @@ func cmdConnectPi(args []string) error {
 		cwd, _ := os.Getwd()
 		ns, err := hookcli.VerifyHTTP(context.Background(), serverURL, apiKey, cwd)
 		if err != nil {
-			return err
+			return verificationFailure(err)
 		}
-		fmt.Printf("punk: verified: HTTP API reachable, namespace %s\n", ns)
+		fmt.Printf("punk: HTTP namespace lookup returned %s for %s.\n", ns, cwd)
+		if piNS != "" {
+			fmt.Printf("punk: the project extension pins %s.\n", piNS)
+		}
+		fmt.Println("punk: check the running extension with punk_whoami. Client loading and delivery were not tested.")
 	}
 	fmt.Printf("punk: note - the extension resolves PUNK_URL/PUNK_API_KEY overrides or matching saved credentials at startup (installed URL fallback %s); restart pi or run /reload after reconnecting\n", serverURL)
 	if !*noSkill {
@@ -4173,24 +4161,13 @@ func cmdConnectPi(args []string) error {
 // give the config file and payload shape directly), not a Gemini-CLI-
 // legacy-only inference.
 //
-// Three of Antigravity's five documented events are wired: PostToolUse
-// (observational capture), PreInvocation (doubles as session-start capture
-// AND once-per-conversation context injection, gated to invocationNum==0
-// - see translateAntigravity in normalize.go), and Stop (terminal capture,
-// with its own required-decision reply - see RunFromAntigravity in
-// hookcli.go). PreToolUse (permission gating - out of scope for a
-// passive capture feature, see antigravityGroupEvents' doc comment in
-// connect_antigravity.go) and PostInvocation (identical input schema to
-// PreInvocation, no capturable signal of its own - see
-// antigravityFlatEvents' doc comment) are deliberately never wired.
-//
-// Antigravity's hook payloads carry no prompt text or assistant response
-// text anywhere in their documented schema (see translateAntigravity's own
-// doc comment for the field-by-field check) - there is no UserPromptSubmit
-// capture for Antigravity at all, unlike every other agent this command
-// supports. This command still connects the three events that ARE
-// capturable rather than declining ladder rung A wholesale over that one
-// gap.
+// Four of Antigravity's six documented events are wired: SessionStart
+// (session-start capture AND initial memory injection), PreInvocation
+// (per-turn UserPromptSubmit capture of lastUserInput on invocationNum==0),
+// PostToolUse (tool capture), and Stop (terminal capture, with its own
+// required-decision reply - see RunFromAntigravity in hookcli.go).
+// PreToolUse (permission gating) and PostInvocation are deliberately
+// never wired.
 func cmdConnectAntigravity(args []string) error {
 	fs := flag.NewFlagSet("connect antigravity", flag.ContinueOnError)
 	project := fs.Bool("project", false, "write ./.agents/hooks.json and ./.agents/mcp_config.json instead of the global ~/.gemini/config equivalents")
@@ -4199,7 +4176,7 @@ func cmdConnectAntigravity(args []string) error {
 	force := fs.Bool("force", false, "replace an mcpServers.punk entry punk did not write")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	messaging := fs.Bool("messaging", false, "also wire punk hook inbox entries (PreInvocation context on every invocation, Stop continuation) so agent messages reach this session; see docs/agent-messaging.md")
 	if err := fs.Parse(args); err != nil {
@@ -4237,9 +4214,12 @@ func cmdConnectAntigravity(args []string) error {
 	existedBefore := statErr == nil
 
 	var changed bool
-	if *messaging {
-		changed, err = hookcli.ConnectAntigravityMessaging(hooksPath, punkPath, serverURL)
-	} else {
+	switch {
+	case *messaging:
+		changed, err = hookcli.ConnectAntigravityMessagingNS(hooksPath, punkPath, serverURL, projNS)
+	case *project:
+		changed, err = hookcli.ConnectAntigravityNS(hooksPath, punkPath, serverURL, projNS)
+	default:
 		changed, err = hookcli.ConnectAntigravity(hooksPath, punkPath, serverURL)
 	}
 	if err != nil {
@@ -4253,8 +4233,7 @@ func cmdConnectAntigravity(args []string) error {
 	} else {
 		fmt.Printf("punk: %s already has punk's Antigravity hooks up to date\n", hooksPath)
 	}
-	fmt.Println("punk: note - PreToolUse (permission gating) and PostInvocation are deliberately not wired; punk only observes PostToolUse, PreInvocation (session start + once-per-conversation context injection), and Stop")
-	fmt.Println("punk: note - Antigravity's own hook payloads carry no prompt text, so there is no UserPromptSubmit capture for Antigravity")
+	fmt.Println("punk: note - PreToolUse (permission gating) and PostInvocation are deliberately not wired; punk observes SessionStart (initial memory injection), PreInvocation (prompt capture), PostToolUse, and Stop")
 	mcpPath := ""
 	if *project {
 		mcpPath = filepath.Join(".agents", "mcp_config.json")
@@ -4281,9 +4260,7 @@ func cmdConnectAntigravity(args []string) error {
 		fmt.Printf("punk: MCP server entry in %s (%s)\n", mcpPath, changedWord(mcpChanged))
 	}
 	if *verify {
-		// ConnectAntigravity has no namespace-pin variant: the hooks are
-		// always unpinned, so only the MCP side carries projNS.
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides("", hooksPath, false, projNS, mcpPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "antigravity", hooksPath: hooksPath, hookNS: projNS, mcpNS: projNS, project: *project, messaging: *messaging, noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -4348,7 +4325,7 @@ func cmdConnectCopilot(args []string) error {
 	force := fs.Bool("force", false, "replace an mcpServers.punk entry punk did not write")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	messaging := fs.Bool("messaging", false, "also wire punk hook inbox entries (SessionStart context catch-up, Stop continuation) so agent messages reach this session; see docs/agent-messaging.md")
 	if err := fs.Parse(args); err != nil {
@@ -4426,7 +4403,7 @@ func cmdConnectCopilot(args []string) error {
 		fmt.Printf("punk: MCP server entry in %s (%s)\n", mcpPath, changedWord(mcpChanged))
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides("", hooksPath, false, "", mcpPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "copilot", hooksPath: hooksPath, project: *project, messaging: *messaging, noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -4479,7 +4456,7 @@ func cmdConnectHermes(args []string) error {
 	force := fs.Bool("force", false, "replace an mcp_servers.punk entry punk did not write")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	messaging := fs.Bool("messaging", false, "also wire a punk hook inbox entry (pre_llm_call per-turn context catch-up) so agent messages reach this session; see docs/agent-messaging.md")
 	if err := fs.Parse(args); err != nil {
@@ -4602,7 +4579,7 @@ func cmdConnectHermes(args []string) error {
 		fmt.Printf("punk: MCP server entry in %s (%s)\n", path, changedWord(mcpChanged))
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides("", path, false, "", path, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "hermes", hooksPath: path, messaging: *messaging, noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -4622,22 +4599,26 @@ func cmdConnectHermes(args []string) error {
 // repairs. Any FAIL line exits non-zero; WARN lines (an honest
 // degradation - no diagnostic yet, a consent prompt to expect) do not.
 func cmdDoctor(args []string) error {
+	const doctorUsage = "usage: punk doctor claude-code|cursor|opencode|pi|antigravity|copilot|hermes|openclaw|codex|cline [--project | --config PATH] [--url URL] [--messaging]"
 	if len(args) == 0 {
-		return fmt.Errorf("usage: punk doctor hermes [--config path] [--url URL]")
+		return errors.New(doctorUsage)
 	}
 	client := args[0]
 	fs := flag.NewFlagSet("doctor "+client, flag.ContinueOnError)
+	project := fs.Bool("project", false, "inspect the installation in the current project")
+	messaging := fs.Bool("messaging", false, "require the messaging integration and check the available delivery tools")
 	configPath := fs.String("config", "", "client config file to inspect (default the client's own, e.g. ~/.hermes/config.yaml)")
 	urlFlag := fs.String("url", "", "punk-records server URL (default $PUNK_URL, the credentials file from 'punk login', or http://localhost:9090)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("usage: punk doctor hermes [--config path] [--url URL]")
+		return errors.New(doctorUsage)
 	}
 	rep, err := hookcli.Doctor(context.Background(), client, hookcli.DoctorOptions{
 		ConfigPath: *configPath,
-		URLFlag:    *urlFlag,
+		Project:    *project, Messaging: *messaging,
+		URLFlag: *urlFlag,
 	})
 	if err != nil {
 		return err
@@ -4674,7 +4655,7 @@ func cmdConnectOpenClaw(args []string) error {
 	force := fs.Bool("force", false, "replace an mcp.servers.punk entry punk did not write")
 	apiKeyEnv := fs.String("api-key-env", "", "write Authorization as Bearer ${NAME} instead of the literal key")
 	agentName := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -4740,7 +4721,7 @@ func cmdConnectOpenClaw(args []string) error {
 		fmt.Printf("punk: MCP server entry in %s (%s)\n", configPath, changedWord(mcpChanged))
 	}
 	if *verify {
-		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, connectVerifySides("", pluginDir, false, "", configPath, *noMCP)); err != nil {
+		if err := printConnectVerify(context.Background(), serverURL, apiKey, *apiKeyEnv, verifyOptions{client: "openclaw", messaging: os.Getenv("PUNK_MESSAGING") == "1", noMCP: *noMCP}); err != nil {
 			return err
 		}
 	}
@@ -4768,7 +4749,7 @@ func cmdConnectCodex(args []string) error {
 	force := fs.Bool("force", false, "replace an [mcp_servers.punk] table punk did not write")
 	apiKeyEnv := fs.String("api-key-env", "", "name of an env var Codex reads the bearer token from instead of embedding the key (a GUI launch inherits no shell environment, so leave this unset for Codex Desktop)")
 	agent := fs.String("agent", defaultAgentName(), "identity written into the MCP entry (X-Punk-Agent)")
-	verify := fs.Bool("verify", false, "after writing config, open an MCP session to the server and call whoami")
+	verify := fs.Bool("verify", false, "check MCP tools, requested messaging capabilities and whoami after writing config")
 	noSkill := fs.Bool("no-skill", false, "do not install the generated punk-memory and punk-plan skills")
 	messaging := fs.Bool("messaging", false, "also wire punk hook inbox entries (SessionStart/UserPromptSubmit context catch-up, Stop continuation) so agent messages reach this session; see docs/agent-messaging.md")
 	wake := fs.Bool("wake", false, "also wire native wake hooks (SessionStart/UserPromptSubmit/Stop ensure, SessionEnd stop) so new agent messages nudge this idle session through its native transport; implies --messaging; Unix only; see docs/agent-messaging.md")
@@ -4862,10 +4843,10 @@ func cmdConnectCodex(args []string) error {
 		hookScopes, mcpScopes := codexVerifyScopes(codexHome, punkPath)
 		verifyAPIKey, err := connectVerifyAPIKey(apiKey, *apiKeyEnv)
 		if err != nil {
-			return err
+			return verificationFailure(err)
 		}
-		if err := printCodexVerify(context.Background(), serverURL, verifyAPIKey, hookScopes, mcpScopes); err != nil {
-			return err
+		if err := printCodexVerify(context.Background(), serverURL, verifyAPIKey, hookScopes, mcpScopes, *messaging || *wake); err != nil {
+			return verificationFailure(err)
 		}
 	}
 	if !*noSkill {
@@ -5020,5 +5001,102 @@ func cmdLogout(_ []string) error {
 		return err
 	}
 	fmt.Printf("punk: removed %s\n", path)
+	envPath := hookcli.ShellEnvPath()
+	removed, err := hookcli.RemoveShellEnv(envPath)
+	if err != nil {
+		return err
+	}
+	if removed {
+		fmt.Printf("punk: removed %s\n", envPath)
+	}
 	return nil
+}
+
+func attachPriceTable(mgr *llm.Manager, cfg *config.Config, log *slog.Logger) error {
+	prices, err := llm.LoadPrices(cfg.Budgets.PriceTablePath)
+	if err != nil {
+		return fmt.Errorf("price table: %w", err)
+	}
+	if log != nil && prices.Stale(time.Now(), 60*24*time.Hour) {
+		log.Warn("price table is stale; costs will drift", "as_of", prices.AsOf)
+	}
+	mgr.Prices = prices
+	return nil
+}
+
+// splitShellWords splits a command string into argv tokens respecting
+// POSIX single quotes, double quotes, and backslash escapes outside
+// single quotes.
+func splitShellWords(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			inToken = true
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
+					escaped = true
+				} else {
+					cur.WriteByte(c)
+				}
+			default:
+				cur.WriteByte(c)
+			}
+			inToken = true
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case '\\':
+			escaped = true
+			inToken = true
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if escaped {
+		return nil, errors.New("trailing backslash")
+	}
+	if inSingle || inDouble {
+		return nil, errors.New("unterminated quote")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }

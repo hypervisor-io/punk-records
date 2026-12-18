@@ -149,6 +149,9 @@ func TestOpenCodeCommandRender(t *testing.T) {
 		if !ok || !strings.Contains(text, body) {
 			t.Fatalf("%s: rendered file must carry the shared CommandBody verbatim", name)
 		}
+		if !strings.HasSuffix(text, "\nArguments: $ARGUMENTS\n") {
+			t.Fatalf("%s: OpenCode command template must end with Arguments: $ARGUMENTS so CLI args substitute", name)
+		}
 		forbidGuidance(t, text, "{{", "<no value>", "—", "–")
 	}
 }

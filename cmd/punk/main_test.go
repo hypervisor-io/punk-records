@@ -443,3 +443,88 @@ func TestSyncSkillsOnSpecChangeTracksRegistry(t *testing.T) {
 	stop()
 	<-done
 }
+
+func TestLoginAndLogoutShellEnvLifecycle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	creds := filepath.Join(home, ".punk", "credentials.json")
+	t.Setenv("PUNK_CREDENTIALS", creds)
+
+	// 1. HTTPS login writes credentials + shell env including PUNK_API_KEY.
+	if _, err := captureStdout(t, func() error {
+		return cmdLogin([]string{"--url", "https://punk.example.com", "--api-key", "prk_secret"})
+	}); err != nil {
+		t.Fatalf("cmdLogin https: %v", err)
+	}
+	envPath := filepath.Join(home, ".punk", "env")
+	rawEnv, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("env file not created: %v", err)
+	}
+	if !strings.Contains(string(rawEnv), "PUNK_API_KEY=") {
+		t.Fatalf("https login omitted PUNK_API_KEY:\n%s", rawEnv)
+	}
+
+	// 2. Logout removes both credentials.json and managed ~/.punk/env.
+	if _, err := captureStdout(t, func() error { return cmdLogout(nil) }); err != nil {
+		t.Fatalf("cmdLogout: %v", err)
+	}
+	if _, err := os.Stat(creds); !os.IsNotExist(err) {
+		t.Fatalf("credentials.json still exists after logout")
+	}
+	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+		t.Fatalf("managed env file still exists after logout")
+	}
+
+	// 3. Cleartext remote login omits PUNK_API_KEY from ~/.punk/env.
+	if _, err := captureStdout(t, func() error {
+		return cmdLogin([]string{"--url", "http://remote.example.com:9090", "--api-key", "prk_secret"})
+	}); err != nil {
+		t.Fatalf("cmdLogin cleartext remote: %v", err)
+	}
+	rawEnv, err = os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEnv), "PUNK_API_KEY") || !strings.Contains(string(rawEnv), "PUNK_URL=") {
+		t.Fatalf("cleartext remote login leaked PUNK_API_KEY or dropped PUNK_URL:\n%s", rawEnv)
+	}
+
+	// 4. Logout preserves a user-authored env file lacking the managed header.
+	if err := os.WriteFile(envPath, []byte("export CUSTOM=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return cmdLogout(nil) }); err != nil {
+		t.Fatalf("cmdLogout with foreign env: %v", err)
+	}
+	if got, err := os.ReadFile(envPath); err != nil || string(got) != "export CUSTOM=1\n" {
+		t.Fatalf("foreign env file was modified or removed: %q (%v)", got, err)
+	}
+}
+
+func TestCmdConsolidateUsesEmbedderAndPriceTable(t *testing.T) {
+	cfgPath, _ := ingestConfig(t)
+	badEmbCfg := filepath.Join(t.TempDir(), "bad-emb.yaml")
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify newEmbedder is invoked by cmdConsolidate (local provider is recognized
+	// and uses PUNK_MODEL_CACHE / model validation rather than OllamaEmbedder).
+	if err := os.WriteFile(badEmbCfg, append(rawCfg, []byte("ai:\n  embeddings:\n    provider: local\n    model: unknown-model-id\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdConsolidate([]string{"--config", badEmbCfg, "--ns", "ns"}); err == nil || !strings.Contains(err.Error(), "unknown-model-id") {
+		t.Fatalf("expected newEmbedder error for unknown local model, got: %v", err)
+	}
+
+	// Verify attachPriceTable is invoked when ai.enabled=true.
+	badPriceCfg := filepath.Join(t.TempDir(), "bad-price.yaml")
+	if err := os.WriteFile(badPriceCfg, append(rawCfg, []byte("ai:\n  enabled: true\n  profiles:\n    default:\n      model: gpt-5\nbudgets:\n  price_table_path: /no/such/prices.json\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdConsolidate([]string{"--config", badPriceCfg, "--ns", "ns"}); err == nil || !strings.Contains(err.Error(), "price table") {
+		t.Fatalf("expected price table error from cmdConsolidate, got: %v", err)
+	}
+}

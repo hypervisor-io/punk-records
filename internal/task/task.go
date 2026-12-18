@@ -21,18 +21,21 @@ const (
 
 // Event types. Every constant gets a payload struct and a round-trip test.
 const (
-	EventSubmitted       = "submitted"
-	EventRouted          = "routed"
-	EventStatusChange    = "status_change"
-	EventIteration       = "iteration"
-	EventToolCall        = "tool_call"
-	EventFinding         = "finding"
-	EventProposal        = "proposal"
-	EventBudgetExhausted = "budget_exhausted"
-	EventHandoff         = "handoff"
-	EventError           = "error"
-	EventLabel           = "label"   // harvested ground truth (P13.3)
-	EventMessage         = "message" // A2A inbound/outbound message (task history)
+	EventSubmitted          = "submitted"
+	EventRouted             = "routed"
+	EventStatusChange       = "status_change"
+	EventIteration          = "iteration"
+	EventToolCall           = "tool_call"
+	EventFinding            = "finding"
+	EventProposal           = "proposal"
+	EventProposalDecision   = "proposal_decision"
+	EventProposalCorrection = "proposal_correction"
+	EventProposalApplied    = "proposal_applied"
+	EventBudgetExhausted    = "budget_exhausted"
+	EventHandoff            = "handoff"
+	EventError              = "error"
+	EventLabel              = "label"   // harvested ground truth (P13.3)
+	EventMessage            = "message" // A2A inbound/outbound message (task history)
 )
 
 // transitions is the whole state machine. working -> submitted is the
@@ -114,4 +117,21 @@ type StatusChangePayload struct {
 	From   string `json:"from"`
 	To     string `json:"to"`
 	Reason string `json:"reason,omitempty"`
+}
+
+// ProposalDecisionPayload records the transition as it occurred. The
+// event actor and timestamp identify the reviewer and decision time.
+type ProposalDecisionPayload struct {
+	ProposalID  string `json:"proposal_id"`
+	From        string `json:"from"`
+	To          string `json:"to"`
+	Reason      string `json:"reason,omitempty"`
+	ExternalRef string `json:"external_ref,omitempty"`
+}
+
+// ProposalAppliedPayload records a consumer's application of an approval,
+// independently of the approval itself.
+type ProposalAppliedPayload struct {
+	ProposalID  string `json:"proposal_id"`
+	ExternalRef string `json:"external_ref"`
 }

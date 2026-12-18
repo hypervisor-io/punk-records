@@ -42,6 +42,7 @@ func limitsServer(t *testing.T, lim Limits) (*Server, *region.Store) {
 		Bus:    bus.New(),
 		Limits: lim,
 	})
+	t.Cleanup(s.Close)
 	return s, reg
 }
 

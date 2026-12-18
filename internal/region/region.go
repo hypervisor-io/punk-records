@@ -72,6 +72,18 @@ func (s *Store) Ensure(ctx context.Context, ns, title string) error {
 
 // Register joins an agent to a region (idempotent; updates role).
 func (s *Store) Register(ctx context.Context, ns, agent, role string) error {
+	return s.register(ctx, ns, agent, role, false)
+}
+
+// RegisterPreserveRole joins an agent to a region (idempotent), setting
+// role only when creating the member or when its stored role is blank.
+// Background hooks, plugins, and wake listeners use this so an explicit
+// role set via join/register (e.g. "planner") is never overwritten.
+func (s *Store) RegisterPreserveRole(ctx context.Context, ns, agent, role string) error {
+	return s.register(ctx, ns, agent, role, true)
+}
+
+func (s *Store) register(ctx context.Context, ns, agent, role string, preserveRole bool) error {
 	if ns == "" || agent == "" {
 		return fmt.Errorf("region: namespace and agent required")
 	}
@@ -79,10 +91,17 @@ func (s *Store) Register(ctx context.Context, ns, agent, role string) error {
 		return err
 	}
 	now := store.TimeToDB(s.now())
-	_, err := s.db.ExecContext(ctx, s.db.Rebind(`
+	q := `
 		INSERT INTO region_members (namespace, agent, role, joined_at, last_seen_at) VALUES ($1, $2, $3, $4, $4)
-		ON CONFLICT (namespace, agent) DO UPDATE SET role = excluded.role, last_seen_at = excluded.last_seen_at`),
-		ns, agent, role, now)
+		ON CONFLICT (namespace, agent) DO UPDATE SET role = excluded.role, last_seen_at = excluded.last_seen_at`
+	if preserveRole {
+		q = `
+		INSERT INTO region_members (namespace, agent, role, joined_at, last_seen_at) VALUES ($1, $2, $3, $4, $4)
+		ON CONFLICT (namespace, agent) DO UPDATE SET
+			role = CASE WHEN TRIM(region_members.role) = '' THEN excluded.role ELSE region_members.role END,
+			last_seen_at = excluded.last_seen_at`
+	}
+	_, err := s.db.ExecContext(ctx, s.db.Rebind(q), ns, agent, role, now)
 	return err
 }
 

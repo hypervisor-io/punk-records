@@ -232,3 +232,37 @@ func TestInboxBindingLegacyCallRecordsUnknownSetter(t *testing.T) {
 		t.Fatalf("unbound info = (%v, %v), want not-ok", ok, err)
 	}
 }
+
+func TestSetInboxBindingForOwnershipPolicy(t *testing.T) {
+	s := newTest(t)
+	ctx := context.Background()
+	for _, ns := range []string{"ns-good", "ns-evil"} {
+		if err := s.Register(ctx, ns, "claude-code:s1", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetInboxBindingFor(ctx, "ns-good", "claude-code:s1", "alice", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Rejected by policy: original binding to ns-good by alice stays untouched.
+	err := s.SetInboxBindingFor(ctx, "ns-evil", "claude-code:s1", "mallory", func(existing InboxBindingInfo) bool {
+		return existing.SetBy == "mallory"
+	})
+	if !errors.Is(err, ErrInboxOwned) {
+		t.Fatalf("hijack err = %v, want ErrInboxOwned", err)
+	}
+	info, ok, err := s.InboxBindingInfo(ctx, "claude-code:s1")
+	if err != nil || !ok || info.Namespace != "ns-good" || info.SetBy != "alice" {
+		t.Fatalf("binding modified on refused hijack: (%+v, %v, %v)", info, ok, err)
+	}
+	// Allowed by policy (same verified owner): rebind succeeds.
+	if err := s.SetInboxBindingFor(ctx, "ns-evil", "claude-code:s1", "alice", func(existing InboxBindingInfo) bool {
+		return existing.SetBy == "alice"
+	}); err != nil {
+		t.Fatalf("owner rebind failed: %v", err)
+	}
+	info, ok, err = s.InboxBindingInfo(ctx, "claude-code:s1")
+	if err != nil || !ok || info.Namespace != "ns-evil" || info.SetBy != "alice" {
+		t.Fatalf("owner rebind info = (%+v, %v, %v), want ns-evil by alice", info, ok, err)
+	}
+}

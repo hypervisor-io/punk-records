@@ -130,9 +130,10 @@ func (s *Store) WriteDocument(ctx context.Context, ns, prefix, text, writer stri
 	for _, f := range existing {
 		byKey[f.Key] = f.Body
 	}
+	mode := s.defenseMode(ns)
 	for i, body := range chunks {
 		key := fmt.Sprintf("%s/chunk-%04d", prefix, i+1)
-		switch s.defense {
+		switch mode {
 		case "redact":
 			body, _ = Scrub(body)
 		case "block":

@@ -1300,3 +1300,58 @@ func contains(xs []string, want string) bool {
 	}
 	return false
 }
+
+func TestRunBusyRespectsDeferralAcrossSSEHints(t *testing.T) {
+	restore := setTestTimings(timingOverrides{
+		coalesce:      5 * time.Millisecond,
+		diagInterval:  5 * time.Millisecond,
+		reconnectMin:  5 * time.Millisecond,
+		reconnectMax:  20 * time.Millisecond,
+		watchdog:      250 * time.Millisecond,
+		busyRetry:     120 * time.Millisecond,
+		wakeRetry:     30 * time.Millisecond,
+		fetchRetry:    20 * time.Millisecond,
+		controlPoll:   10 * time.Millisecond,
+		requestBounds: 2 * time.Second,
+		livenessProbe: 200 * time.Millisecond,
+		lockWait:      300 * time.Millisecond,
+		lockRetry:     10 * time.Millisecond,
+	})
+	t.Cleanup(restore)
+
+	f := newFakeServer(t)
+	f.put("m1", "planner", "a")
+	tr := newFakeTransport()
+	var firstBusyAt atomic.Int64
+	var secondWakeAt atomic.Int64
+	var calls atomic.Int64
+	tr.wakeFn = func(int) (Outcome, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			firstBusyAt.Store(time.Now().UnixNano())
+			return Outcome{}, ErrBusy
+		}
+		secondWakeAt.Store(time.Now().UnixNano())
+		return Outcome{Accepted: true}, nil
+	}
+	cfg := testConfig(t, f.srv.URL)
+	cancel, _ := runInBackground(t, cfg, tr)
+	defer cancel()
+
+	waitFor(t, "first busy wake", func() bool { return calls.Load() >= 1 })
+	waitFor(t, "sse stream open", func() bool { open, _ := f.streamCount(); return open >= 1 })
+	// Hammer SSE hints immediately while busyRetry (120ms) is active.
+	for i := 0; i < 4; i++ {
+		f.put("hint-"+strconv.Itoa(i), "planner", "x")
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("SSE hints bypassed busyRetry deferral: calls = %d, want 1", calls.Load())
+	}
+
+	waitFor(t, "retry after busyRetry", func() bool { return calls.Load() >= 2 })
+	elapsed := time.Duration(secondWakeAt.Load() - firstBusyAt.Load())
+	if elapsed < 90*time.Millisecond {
+		t.Fatalf("retry fired too early (%v < 90ms); busyRetry was not respected", elapsed)
+	}
+}

@@ -128,6 +128,14 @@ func TestMessagingMembersRegisterAndList(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("re-register = %d: %s", rec.Code, rec.Body)
 	}
+	// Background hook/plugin re-registration with preserve_role keeps worker2 intact.
+	rec = g.do(t, http.MethodPost, "/v1/namespaces/ns-x/members", `{"agent":"alice","role":"claude-code session /mnt/micron/handsfree","preserve_role":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preserve_role re-register = %d: %s", rec.Code, rec.Body)
+	}
+	if members, err := g.s.region.Members(context.Background(), "ns-x"); err != nil || len(members) != 1 || members[0].Role != "worker2" {
+		t.Fatalf("preserve_role overwrote role: %+v %v", members, err)
+	}
 
 	rec = g.do(t, http.MethodGet, "/v1/namespaces/ns-x/members", "")
 	if rec.Code != http.StatusOK {

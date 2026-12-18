@@ -77,9 +77,10 @@ api() { # api <path> - GET an API path as JSON
 # ---- resolve version -------------------------------------------------------
 VERSION="${PUNK_VERSION:-}"
 if [ -z "$VERSION" ]; then
-  # sed extraction works on both compact (gh api) and pretty-printed (curl) JSON
+  # tr splits compact (single-line) and pretty-printed JSON onto separate lines
   VERSION="$(api /releases/latest \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+    | tr '{},' '\n' \
+    | sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$VERSION" ] || fail "could not resolve the latest release tag"
 fi
 PKG="punk_${VERSION}_${GOOS}_${GOARCH}.tar.gz"
@@ -98,11 +99,23 @@ elif [ -n "${GITHUB_TOKEN:-}" ]; then
   # with an octet-stream Accept. This is the only shape that works for a
   # private repo, where the public browser_download_url 404s.
   assets_json="$(api "/releases/tags/${VERSION}")"
+  assets_only="${assets_json#*\"assets\"}"
+  [ "$assets_only" != "$assets_json" ] || assets_only="$assets_json"
   for name in "$PKG" "SHA256SUMS.txt"; do
     # find the asset id that precedes the matching "name" in the release JSON
-    asset_id="$(printf '%s' "$assets_json" | awk -v want="\"${name}\"" '
-      /"id":/     { gsub(/[^0-9]/, "", $2); id=$2 }
-      /"name":/   { if (index($0, want)) { print id; exit } }')"
+    asset_id="$(printf '%s' "$assets_only" | tr '{},' '\n' | awk -v want="$name" '
+      /"id"[[:space:]]*:/ {
+        val = $0
+        sub(/.*"id"[[:space:]]*:[[:space:]]*/, "", val)
+        sub(/[^0-9].*/, "", val)
+        if (val != "") id = val
+      }
+      /"name"[[:space:]]*:/ {
+        val = $0
+        sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", val)
+        sub(/".*/, "", val)
+        if (val == want) { print id; exit }
+      }')"
     [ -n "$asset_id" ] || fail "asset ${name} not found on release ${VERSION}"
     curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
       -H "Accept: application/octet-stream" \
@@ -120,10 +133,12 @@ else
 fi
 
 ( cd "$TMP"
+  sum_line="$(awk -v pkg="$PKG" '$2 == pkg || $2 == ("*" pkg) { print; found=1; exit } END { exit !found }' SHA256SUMS.txt)" \
+    || exit 1
   if command -v sha256sum >/dev/null 2>&1; then
-    grep " ${PKG}\$" SHA256SUMS.txt | sha256sum -c - >/dev/null
+    printf '%s\n' "$sum_line" | sha256sum -c - >/dev/null
   else
-    grep " ${PKG}\$" SHA256SUMS.txt | shasum -a 256 -c - >/dev/null
+    printf '%s\n' "$sum_line" | shasum -a 256 -c - >/dev/null
   fi
 ) || fail "checksum verification failed for ${PKG}"
 say "checksum verified"

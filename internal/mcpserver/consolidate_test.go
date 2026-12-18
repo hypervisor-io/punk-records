@@ -8,6 +8,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hypervisor-io/punk-records/internal/authz"
 	"github.com/hypervisor-io/punk-records/internal/memory"
 	"github.com/hypervisor-io/punk-records/internal/region"
 )
@@ -96,5 +97,64 @@ func TestConsolidateToolDigestAndApply(t *testing.T) {
 	marks, err := mem.NamespaceMarks(ctx)
 	if err != nil || marks["proj"].ConsolidatedAt.IsZero() || !marks[ap.Result.Archive].Archive {
 		t.Fatalf("marks = %+v %v", marks, err)
+	}
+}
+
+func TestConsolidateEnforcesArchiveWriteAndReadGate(t *testing.T) {
+	g := mcpAuthzRigNew(t, true)
+	ctx := context.Background()
+	for k, v := range map[string]string{
+		"/decisions/x": "secret",
+		"/tasks/B":     "open work",
+		"/plan/summary": "plan",
+	} {
+		if _, err := g.mem.Write(ctx, memory.WriteInput{Namespace: "ns-a", Key: k, Body: v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := g.connect(t)
+	ov, res := callConsolidate(t, alice, map[string]any{"namespace": "ns-a"})
+	if res.IsError || ov.Overview == nil || ov.Overview.Plan == nil {
+		t.Fatalf("digest overview failed: err=%v out=%v", res.IsError, text(t, res))
+	}
+	archiveNS := ov.Overview.Plan.Archive
+
+	// Alice has read+write on ns-a only (not on archiveNS): apply must deny.
+	if out, denied, _ := call(t, alice, "consolidate", map[string]any{
+		"namespace": "ns-a", "action": "apply", "summary": "# Summary", "confirm": "ns-a",
+	}); !denied {
+		t.Fatalf("consolidate apply without write on %s must be denied, got %s", archiveNS, out)
+	}
+	if keys, err := g.mem.ListKeys(ctx, "ns-a", "/"); err != nil || len(keys) != 3 {
+		t.Fatalf("denied consolidate apply mutated ns-a keys: %v (%v)", keys, err)
+	}
+
+	// Bob has write-only on ns-a + write on archiveNS (NO read on ns-a): apply
+	// succeeds, and KeptKeys / OpenTasks must be omitted behind OpRead.
+	bobTok, err := g.keys.Create(ctx, "bob-write", "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "bob", "ns-a", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "bob", archiveNS, authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	g.token = bobTok
+	bob := g.connect(t)
+
+	ap, apRes := callConsolidate(t, bob, map[string]any{
+		"namespace": "ns-a", "action": "apply", "summary": "# Approved", "confirm": "ns-a",
+	})
+	if apRes.IsError || ap.Result == nil || ap.Result.Archive != archiveNS {
+		t.Fatalf("write-authorized consolidate apply failed: %s", text(t, apRes))
+	}
+	if len(ap.Result.KeptKeys) != 0 || len(ap.Result.OpenTasks) != 0 {
+		t.Fatalf("write-only caller leaked kept_keys/open_tasks without OpRead: %+v", ap.Result)
+	}
+	if !strings.Contains(ap.Note, "omitted") {
+		t.Fatalf("expected omission note for write-only caller, got %q", ap.Note)
 	}
 }

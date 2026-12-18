@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -133,5 +135,60 @@ func TestAwaitCapKeyedPerInbox(t *testing.T) {
 		if r.err != nil || (r.res != nil && r.res.IsError) {
 			t.Fatalf("concurrent awaits for distinct inboxes must both be admitted (cap keyed per inbox): err=%v res=%v", r.err, r.res)
 		}
+	}
+}
+
+// TestAwaitLimiterKeyedOnVerifiedSubjectNotAgentHeader proves rotating
+// client-controlled X-Punk-Agent headers cannot bypass awaitLimiter on HTTP:
+// the limiter key uses the verified SubjectGate identity, not nsr.identity.
+func TestAwaitLimiterKeyedOnVerifiedSubjectNotAgentHeader(t *testing.T) {
+	g := mcpAuthzRigNew(t, true)
+	if err := g.reg.Register(context.Background(), "ns-a", "shared", ""); err != nil {
+		t.Fatal(err)
+	}
+	sessions := make([]*mcp.ClientSession, defaultAwaitLimit+1)
+	for i := range sessions {
+		sessions[i] = g.connectOpts(t, http.Header{"X-Punk-Agent": {"codex:h" + strconv.Itoa(i)}}, nil, nil)
+	}
+
+	type callResult struct {
+		res *mcp.CallToolResult
+		err error
+	}
+	results := make(chan callResult, len(sessions))
+	for _, cs := range sessions {
+		go func(cs *mcp.ClientSession) {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "await_messages",
+				Arguments: map[string]any{"namespace": "ns-a", "agent": "shared", "timeout_seconds": 2},
+			})
+			results <- callResult{res: res, err: err}
+		}(cs)
+	}
+
+	var refused, admitted int
+	for range sessions {
+		r := <-results
+		switch {
+		case r.err != nil:
+			if strings.Contains(r.err.Error(), "too many concurrent") {
+				refused++
+			} else {
+				t.Fatalf("unexpected await error: %v", r.err)
+			}
+		case r.res != nil && r.res.IsError:
+			body := text(t, r.res)
+			if strings.Contains(body, "too many concurrent") {
+				refused++
+			} else {
+				t.Fatalf("unexpected await tool error: %s", body)
+			}
+		default:
+			admitted++
+		}
+	}
+	if admitted != defaultAwaitLimit || refused != 1 {
+		t.Fatalf("rotating X-Punk-Agent on same verified subject+inbox: got %d admitted, %d refused; want %d admitted, 1 refused",
+			admitted, refused, defaultAwaitLimit)
 	}
 }

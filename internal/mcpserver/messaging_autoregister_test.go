@@ -7,6 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hypervisor-io/punk-records/internal/authz"
 	"github.com/hypervisor-io/punk-records/internal/region"
 )
 
@@ -241,5 +242,35 @@ func TestAnonymousFallbackIdentityNotAutoRegistered(t *testing.T) {
 	members, err := reg.Members(ctx, "ns-an")
 	if err != nil || len(members) != 0 {
 		t.Fatalf("members = %+v (%v), want the anonymous fallback NOT registered", members, err)
+	}
+}
+
+func TestReadOnlyCallerCannotAutoRegisterMember(t *testing.T) {
+	g := mcpAuthzRigNew(t, true)
+	ctx := context.Background()
+	tok, err := g.keys.Create(ctx, "bob-ro", "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "bob", "ns-ro", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	g.token = tok
+	cs := g.connectOpts(t, http.Header{"X-Punk-Agent": {"codex:ro-agent"}}, nil, nil)
+
+	var rd struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	callJSON(t, cs, "read_messages", map[string]any{"namespace": "ns-ro", "agent": "ghost:read"}, &rd)
+	callJSON(t, cs, "await_messages", map[string]any{"namespace": "ns-ro", "agent": "ghost:await", "timeout_seconds": 1}, &rd)
+
+	members, err := g.reg.Members(ctx, "ns-ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 0 {
+		t.Fatalf("read-only subject mutated region_members: %+v, want empty", members)
 	}
 }

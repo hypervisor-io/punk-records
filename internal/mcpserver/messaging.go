@@ -174,7 +174,17 @@ func autoRegisterMember(ctx context.Context, d Deps, ns, agent string) {
 			return
 		}
 	}
+	if err := authorizeNS(ctx, ns, authz.OpWrite); err != nil {
+		return
+	}
 	_ = d.Region.Register(ctx, ns, agent, "")
+}
+
+func awaitSubject(ctx context.Context) string {
+	if subj := gateSubject(namespaceGateFrom(ctx)); subj != "" {
+		return subj
+	}
+	return "mcp"
 }
 
 // Messaging shares region persistence with HTTP. Agent addresses only route
@@ -310,7 +320,7 @@ func registerMessagingTools(s *mcp.Server, d Deps, nsr *nsResolver) {
 			// waits. The key is the per-inbox subject+namespace+agent -
 			// the same key the HTTP streams use - released by defer the
 			// moment WaitMessages returns or ctx is cancelled.
-			awaitKey := api.InboxStreamKey(nsr.identity(req), ns, in.Agent)
+			awaitKey := api.InboxStreamKey(awaitSubject(ctx), ns, in.Agent)
 			if !awaits.acquire(awaitKey) {
 				return nil, messagesOut{}, fmt.Errorf("too many concurrent await_messages for %q; retry after an outstanding wait completes", awaitKey)
 			}

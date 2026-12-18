@@ -33,7 +33,11 @@ func TestInboxAntigravityPreInvocationInjectsEveryInvocationAndAcks(t *testing.T
 	out, _ := runInbox(t, InboxOpts{Client: "antigravity", Mode: "context", Event: "PreInvocation", BaseURL: srv.URL, Namespace: "ns1"}, antigravityPreInvocationPayload)
 
 	var reply struct {
-		InjectSteps []map[string]string `json:"injectSteps"`
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &reply); err != nil {
 		t.Fatalf("stdout is not one JSON object: %q (%v)", out, err)
@@ -41,9 +45,12 @@ func TestInboxAntigravityPreInvocationInjectsEveryInvocationAndAcks(t *testing.T
 	if len(reply.InjectSteps) != 1 {
 		t.Fatalf("PreInvocation reply must carry exactly one injected step: %q", out)
 	}
-	got := reply.InjectSteps[0]["ephemeralMessage"]
+	if strings.Contains(out, "ephemeralMessage") {
+		t.Fatalf("must not emit deprecated ephemeralMessage: %q", out)
+	}
+	got := reply.InjectSteps[0].SystemMessage.SystemMessage
 	if want := RenderInbox("ns1", "antigravity:a1", []InboxMessage{antigravityMsg("m1")}); got != want {
-		t.Fatalf("ephemeralMessage mismatch:\ngot:  %q\nwant: %q", got, want)
+		t.Fatalf("systemMessage mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
 	if ids := f.ackedIDs(); len(ids) != 1 || ids[0] != "m1" {
 		t.Fatalf("m1 must be acked after print, acked=%v", ids)
@@ -153,14 +160,66 @@ func TestInboxAntigravityPreInvocationEmptyInboxCarriesRouting(t *testing.T) {
 	_, srv := newFakeInbox(t)
 	out, _ := runInbox(t, InboxOpts{Client: "antigravity", Mode: "context", Event: "PreInvocation", BaseURL: srv.URL, Namespace: "ns1"}, antigravityPreInvocationPayload)
 	var reply struct {
-		InjectSteps []map[string]string `json:"injectSteps"`
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &reply); err != nil || len(reply.InjectSteps) != 1 {
 		t.Fatalf("empty PreInvocation must carry one injectSteps entry with the routing identity: %q (%v)", out, err)
 	}
 	// Antigravity has no wake transport, so the identity block carries no
 	// wake wording (P1-A).
-	if g := reply.InjectSteps[0]["ephemeralMessage"]; !strings.Contains(g, "[PUNK ROUTING]") || strings.Contains(g, "wake") {
+	if g := reply.InjectSteps[0].SystemMessage.SystemMessage; !strings.Contains(g, "[PUNK ROUTING]") || strings.Contains(g, "wake") {
 		t.Fatalf("routing identity wrong on empty PreInvocation: %q", g)
+	}
+}
+
+func TestInboxAntigravityStopContinuationActiveAllowsWithoutLeasing(t *testing.T) {
+	inboxTestEnv(t)
+	f, srv := newFakeInbox(t)
+	f.add(antigravityMsg("m1"))
+	payload := `{"executionNum":1,"terminationReason":"NO_TOOL_CALL","error":"","fullyIdle":true,"continuationActive":true,"conversationId":"a1","workspacePaths":["/work/proj"]}`
+	out, _ := runInbox(t, InboxOpts{Client: "antigravity", Mode: "continue", Event: "Stop", BaseURL: srv.URL, Namespace: "ns1"}, payload)
+	if strings.TrimSpace(out) != `{"decision":"allow"}` {
+		t.Fatalf("continuationActive=true Stop must allow, got %q", out)
+	}
+	f.mu.Lock()
+	reads := len(f.reads)
+	f.mu.Unlock()
+	if reads != 0 {
+		t.Fatalf("continuationActive=true Stop must not lease messages it cannot deliver, GET /messages count=%d", reads)
+	}
+	if ids := f.ackedIDs(); len(ids) != 0 {
+		t.Fatalf("continuationActive=true Stop acks nothing, acked=%v", ids)
+	}
+	// Defense in depth: direct replyAntigravityInbox call also refuses continue.
+	rep := replyAntigravityInbox(InboxReplyRequest{
+		Mode:     "continue",
+		Payload:  InboxPayload{Event: "Stop", ContinuationActive: true},
+		Delivery: Delivery{Rendered: "msg", Continue: true},
+	})
+	if strings.TrimSpace(string(rep.Out)) != `{"decision":"allow"}` || rep.Delivered {
+		t.Fatalf("direct reply with ContinuationActive=true must allow and report Delivered=false: %+v", rep)
+	}
+}
+
+func TestInboxAntigravityPayloadParsingEventAndCWD(t *testing.T) {
+	p, err := parseAntigravityInboxPayload("", []byte(`{"hookEventName":"Stop","conversationId":"a1","cwd":"/direct/cwd","workspacePaths":["/fallback"],"continuationActive":true,"fullyIdle":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Event != "Stop" || p.CWD != "/direct/cwd" || !p.ContinuationActive || p.FullyIdle == nil || *p.FullyIdle {
+		t.Fatalf("parsed payload mismatch: %+v", p)
+	}
+
+	// --event flag wins over hookEventName, and workspacePaths[0] is fallback when cwd is absent.
+	p2, err := parseAntigravityInboxPayload("PreInvocation", []byte(`{"hookEventName":"Stop","conversationId":"a1","workspacePaths":["/fallback"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Event != "PreInvocation" || p2.CWD != "/fallback" {
+		t.Fatalf("flag override / cwd fallback mismatch: %+v", p2)
 	}
 }

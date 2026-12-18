@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,7 +38,9 @@ func testServer(t *testing.T) *Server {
 		clk = clk.Add(time.Millisecond)
 		return clk
 	}
-	return New(testLogger(), Deps{Memory: memory.New(db, now)})
+	s := New(testLogger(), Deps{Memory: memory.New(db, now)})
+	t.Cleanup(s.Close)
+	return s
 }
 
 func do(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
@@ -468,5 +471,44 @@ func TestAgentNamespaceEndpoint(t *testing.T) {
 	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/agent/namespace", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing cwd must 400, got %d", rec.Code)
+	}
+}
+
+func TestMemoryEventsConcurrencyCap(t *testing.T) {
+	s := testServer(t)
+	s.bus = bus.New()
+	s.streams = newConcurrencyLimiter(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/v1/namespaces/ns/events", nil).WithContext(ctx)
+	pr, pw := io.Pipe()
+	rec := &streamRecorder{ResponseRecorder: httptest.NewRecorder(), w: pw}
+	done := make(chan struct{})
+	go func() {
+		s.Router().ServeHTTP(rec, req)
+		_ = pw.Close()
+		close(done)
+	}()
+
+	// Wait until the first stream is inside the event loop (publish triggers write).
+	deadline := time.Now().Add(2 * time.Second)
+	for s.streams.inUse(InboxStreamKey("", "ns", "memory-events")) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("first memory stream did not acquire slot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	over := do(t, s, http.MethodGet, "/v1/namespaces/ns/events", "")
+	if over.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-cap /v1/namespaces/ns/events = %d, want 429: %s", over.Code, over.Body.String())
+	}
+
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	if got := s.streams.inUse(InboxStreamKey("", "ns", "memory-events")); got != 0 {
+		t.Fatalf("inUse after disconnect = %d, want 0", got)
 	}
 }

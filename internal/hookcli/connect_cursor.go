@@ -131,9 +131,9 @@ func connectCursor(hooksPath, punkPath, serverURL, ns string, messaging bool) (c
 // connect.go) so isPunkManagedCursor's optional-quote tolerance on a later
 // run applies identically.
 func punkCursorHookCommand(punkPath, serverURL, ns string) string {
-	cmd := fmt.Sprintf("%s hook --from cursor --url %s", quotePunkPath(punkPath), serverURL)
+	cmd := fmt.Sprintf("%s hook --from cursor --url %s", ShellQuote(punkPath), ShellQuote(serverURL))
 	if ns != "" {
-		cmd += " --ns " + ns
+		cmd += " --ns " + ShellQuote(ns)
 	}
 	return cmd
 }

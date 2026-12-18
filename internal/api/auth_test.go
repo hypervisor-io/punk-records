@@ -30,6 +30,7 @@ func authServer(t *testing.T) (*Server, *Keys, *store.DB) {
 	now := func() time.Time { clk = clk.Add(time.Millisecond); return clk }
 	keys := NewKeys(db, now)
 	s := New(testLogger(), Deps{Memory: memory.New(db, now), Keys: keys})
+	t.Cleanup(s.Close)
 	return s, keys, db
 }
 

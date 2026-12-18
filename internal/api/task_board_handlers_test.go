@@ -152,3 +152,36 @@ func TestRecentOffset(t *testing.T) {
 		t.Fatalf("second page = %s", got)
 	}
 }
+
+func TestTaskBoardWaitConcurrencyCap(t *testing.T) {
+	s, _, _ := brainTestServer(t)
+	s.bus = bus.New()
+	s.streams = newConcurrencyLimiter(1)
+
+	done := make(chan int, 1)
+	go func() {
+		rr := do(t, s, http.MethodGet, "/v1/namespaces/board/tasks?wait=2", "")
+		done <- rr.Code
+	}()
+
+	key := InboxStreamKey("", "board", "task-board")
+	deadline := time.Now().Add(2 * time.Second)
+	for s.streams.inUse(key) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("first long-poll wait did not acquire slot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	over := do(t, s, http.MethodGet, "/v1/namespaces/board/tasks?wait=2", "")
+	if over.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-cap wait = %d, want 429: %s", over.Code, over.Body.String())
+	}
+
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("first wait status = %d, want 200", code)
+	}
+	if s.streams.inUse(key) != 0 {
+		t.Fatalf("expected wait slot released, inUse = %d", s.streams.inUse(key))
+	}
+}

@@ -414,8 +414,15 @@ func New(d Deps) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "submit_task",
 		Description: "Submit an investigation task; dedups by open external_ref and routes to a domain agent."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in submitIn) (*mcp.CallToolResult, submitOut, error) {
-			if in.Source == "" {
+			if strings.TrimSpace(in.Source) == "" {
 				return nil, submitOut{}, fmt.Errorf("source is required")
+			}
+			// agent.Runtime reads (ListKeys/Recall) and writes (Remember) t.Source.
+			if err := authorizeNS(ctx, in.Source, authz.OpWrite); err != nil {
+				return nil, submitOut{}, err
+			}
+			if err := authorizeNS(ctx, in.Source, authz.OpRead); err != nil {
+				return nil, submitOut{}, err
 			}
 			tk, created, err := d.Ledger.Submit(ctx, task.SubmitInput{
 				ExternalRef: in.ExternalRef, Source: in.Source, Kind: in.Kind,
@@ -1409,6 +1416,12 @@ func registerRegionTools(s *mcp.Server, d Deps, nsr *nsResolver) {
 			if in.Agent == "" {
 				in.Agent = nsr.identity(req)
 			}
+			g := namespaceGateFrom(ctx)
+			if in.Inbox {
+				if err := precheckInboxBind(ctx, d.Region, ns, in.Agent, g); err != nil {
+					return nil, nil, err
+				}
+			}
 			if err := d.Region.Register(ctx, ns, in.Agent, in.Role); err != nil {
 				return nil, nil, err
 			}
@@ -1417,7 +1430,9 @@ func registerRegionTools(s *mcp.Server, d Deps, nsr *nsResolver) {
 			// creates or replaces a binding (a plain register never
 			// auto-binds, so cwd hops cannot silently rewire delivery).
 			if in.Inbox {
-				if err := d.Region.SetInboxBinding(ctx, ns, in.Agent); err != nil {
+				if err := d.Region.SetInboxBindingFor(ctx, ns, in.Agent, gateSubject(g), func(existing region.InboxBindingInfo) bool {
+					return canRebindInbox(ctx, ns, g, existing)
+				}); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -1501,11 +1516,15 @@ func registerRegionTools(s *mcp.Server, d Deps, nsr *nsResolver) {
 // subscriptions - an evicted session cannot receive what the registry
 // can no longer gate. Closing an already-closed (churned-out) session
 // is a no-op, so ordinary churn is pruned under the same bound.
+const maxSubjectSubscriptionSessions = 64
+
 type subscriptions struct {
-	mu       sync.RWMutex
-	uris     map[string]map[*mcp.ServerSession]NamespaceGate
-	sessions map[*mcp.ServerSession]*subSession
-	order    []*mcp.ServerSession // first-subscribe order, oldest first
+	mu            sync.RWMutex
+	uris          map[string]map[*mcp.ServerSession]NamespaceGate
+	sessions      map[*mcp.ServerSession]*subSession
+	order         []*mcp.ServerSession // first-subscribe order, oldest first
+	maxSessions   int
+	maxPerSubject int
 }
 
 // subSession is the registry state of one session: the verified subject
@@ -1517,64 +1536,50 @@ type subscriptions struct {
 // bind and stay fully trusted, matching the gate model.
 type subSession struct {
 	bound   bool
+	closed  bool
 	subject string
 	uris    map[string]bool
 }
 
 func newSubscriptions() *subscriptions {
 	return &subscriptions{
-		uris:     map[string]map[*mcp.ServerSession]NamespaceGate{},
-		sessions: map[*mcp.ServerSession]*subSession{},
+		uris:          map[string]map[*mcp.ServerSession]NamespaceGate{},
+		sessions:      map[*mcp.ServerSession]*subSession{},
+		maxSessions:   maxCachedSessions,
+		maxPerSubject: maxSubjectSubscriptionSessions,
 	}
 }
 
-// add records one subscription. It rejects a subscribe that would bind
-// the session's subscriptions to a different verified subject than the
-// one that created them, and evicts (closes) the oldest sessions when a
-// new session would exceed the cap. Eviction closes the SDK session
-// BEFORE dropping its registry entries - the opposite order would open
-// a window where the SDK could still deliver to a session this registry
-// already forgot - and closing runs outside the lock, so a victim is
-// still fully gated while its close is in flight.
-func (s *subscriptions) add(uri string, ss *mcp.ServerSession, g NamespaceGate) error {
+type evictedSession struct {
+	ss     *mcp.ServerSession
+	uris   map[string]bool
+	closed bool
+}
+
+func (s *subscriptions) evictAtLocked(idx int) evictedSession {
+	victim := s.order[idx]
+	s.order = append(s.order[:idx], s.order[idx+1:]...)
+	vst := s.sessions[victim]
+	delete(s.sessions, victim)
+	return evictedSession{ss: victim, uris: vst.uris, closed: vst.closed}
+}
+
+func (s *subscriptions) markClosed(ss *mcp.ServerSession) {
+	if ss == nil {
+		return
+	}
 	s.mu.Lock()
-	var evicted []struct {
-		ss   *mcp.ServerSession
-		uris map[string]bool
+	defer s.mu.Unlock()
+	if st, ok := s.sessions[ss]; ok {
+		st.closed = true
 	}
-	st := s.sessions[ss]
-	if st == nil {
-		for len(s.sessions) >= maxCachedSessions {
-			victim := s.order[0]
-			s.order = s.order[1:]
-			vst := s.sessions[victim]
-			delete(s.sessions, victim)
-			evicted = append(evicted, struct {
-				ss   *mcp.ServerSession
-				uris map[string]bool
-			}{victim, vst.uris})
-		}
-		st = &subSession{uris: map[string]bool{}}
-		s.sessions[ss] = st
-		s.order = append(s.order, ss)
-	}
-	if g != nil {
-		subject := gateSubject(g)
-		if st.bound && st.subject != subject {
-			s.mu.Unlock()
-			return fmt.Errorf("mcp session subscriptions are bound to a different verified subject")
-		}
-		st.bound = true
-		st.subject = subject
-	}
-	if s.uris[uri] == nil {
-		s.uris[uri] = map[*mcp.ServerSession]NamespaceGate{}
-	}
-	s.uris[uri][ss] = g
-	st.uris[uri] = true
-	s.mu.Unlock()
+}
+
+func (s *subscriptions) dropEvicted(evicted []evictedSession) {
 	for _, ev := range evicted {
-		_ = ev.ss.Close() // the SDK delivery subscriptions die here...
+		if !ev.closed && ev.ss != nil && ev.ss.InitializeParams() != nil {
+			_ = ev.ss.Close() // the SDK delivery subscriptions die here...
+		}
 		s.mu.Lock()
 		// ...so dropping the entries is safe now. A session that
 		// re-subscribed mid-eviction is tracked again with fresh state;
@@ -1591,6 +1596,96 @@ func (s *subscriptions) add(uri string, ss *mcp.ServerSession, g NamespaceGate) 
 		}
 		s.mu.Unlock()
 	}
+}
+
+// add records one subscription. It rejects a subscribe that would bind
+// the session's subscriptions to a different verified subject than the
+// one that created them, prefers evicting already-closed sessions, enforces a
+// per-subject cap so one client cannot evict other users' live sessions, and
+// closes evicted live sessions BEFORE dropping their registry entries.
+func (s *subscriptions) add(uri string, ss *mcp.ServerSession, g NamespaceGate) error {
+	s.mu.Lock()
+	var evicted []evictedSession
+	st := s.sessions[ss]
+	newSession := st == nil
+	if newSession {
+		// 1. Prefer pruning already-closed sessions before touching any live session.
+		for i := 0; i < len(s.order); {
+			if s.sessions[s.order[i]].closed {
+				evicted = append(evicted, s.evictAtLocked(i))
+				continue
+			}
+			i++
+		}
+		// 2. Enforce per-subject cap on gated transports by evicting that
+		// subject's own oldest session, never another user's live session.
+		if g != nil && s.maxPerSubject > 0 {
+			subj := gateSubject(g)
+			subjIndices := func() []int {
+				var idx []int
+				for i, cand := range s.order {
+					cst := s.sessions[cand]
+					if cst.bound && cst.subject == subj {
+						idx = append(idx, i)
+					}
+				}
+				return idx
+			}
+			for indices := subjIndices(); len(indices) >= s.maxPerSubject; indices = subjIndices() {
+				evicted = append(evicted, s.evictAtLocked(indices[0]))
+			}
+		}
+		// 3. Enforce global session cap. On gated transports, only evict
+		// same-subject sessions; refuse if all slots belong to other users'
+		// live sessions. On trusted transports (g == nil), evict oldest.
+		for len(s.sessions) >= s.maxSessions {
+			evictIdx := -1
+			if g == nil {
+				evictIdx = 0
+			} else {
+				subj := gateSubject(g)
+				for i, cand := range s.order {
+					cst := s.sessions[cand]
+					if cst.bound && cst.subject == subj {
+						evictIdx = i
+						break
+					}
+				}
+			}
+			if evictIdx < 0 {
+				s.mu.Unlock()
+				s.dropEvicted(evicted)
+				return fmt.Errorf("too many active subscription sessions")
+			}
+			evicted = append(evicted, s.evictAtLocked(evictIdx))
+		}
+		st = &subSession{uris: map[string]bool{}}
+		s.sessions[ss] = st
+		s.order = append(s.order, ss)
+	}
+	if g != nil {
+		subject := gateSubject(g)
+		if st.bound && st.subject != subject {
+			s.mu.Unlock()
+			s.dropEvicted(evicted)
+			return fmt.Errorf("mcp session subscriptions are bound to a different verified subject")
+		}
+		st.bound = true
+		st.subject = subject
+	}
+	if s.uris[uri] == nil {
+		s.uris[uri] = map[*mcp.ServerSession]NamespaceGate{}
+	}
+	s.uris[uri][ss] = g
+	st.uris[uri] = true
+	s.mu.Unlock()
+	if newSession && ss != nil && ss.InitializeParams() != nil {
+		go func() {
+			_ = ss.Wait()
+			s.markClosed(ss)
+		}()
+	}
+	s.dropEvicted(evicted)
 	return nil
 }
 
@@ -1661,6 +1756,7 @@ func reauthorizeSubscribers(subs *subscriptions, uri, ns string) {
 			continue
 		}
 		_ = ss.Close()       // SDK delivery subscriptions die first...
+		subs.markClosed(ss)  // ...mark dead for eviction priority...
 		subs.remove(uri, ss) // ...so this drop cannot lose a live gate
 	}
 }

@@ -268,3 +268,101 @@ func TestLeaseExtendKeepsReaperAway(t *testing.T) {
 		t.Fatal("extend on completed task accepted")
 	}
 }
+
+func TestReapExpiredSkipsCompletedAndRenewedRace(t *testing.T) {
+	l, _, clk := newTest(t)
+	ctx := context.Background()
+
+	var verID int64
+	if err := l.db.QueryRowContext(ctx, l.db.Rebind(`
+		INSERT INTO agent_versions (name, version, content_hash, loaded_at, active)
+		VALUES ('database', '0.1.0', 'h-race', $1, TRUE) RETURNING id`),
+		store.TimeToDB(clk.Now())).Scan(&verID); err != nil {
+		t.Fatal(err)
+	}
+
+	tkDone, _, err := l.Submit(ctx, SubmitInput{Source: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkRenewed, _, err := l.Submit(ctx, SubmitInput{Source: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkStale, _, err := l.Submit(ctx, SubmitInput{Source: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{tkDone.ID, tkRenewed.ID, tkStale.ID} {
+		if err := l.Claim(ctx, id, "database", verID, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// All three leases are now expired.
+	clk.t = clk.t.Add(5 * time.Minute)
+
+	var notified []string
+	l.Notify = func(taskID, status string) {
+		if status == StatusSubmitted {
+			notified = append(notified, taskID)
+		}
+	}
+	l.reapPreTxHook = func(ctx context.Context, taskID string) error {
+		switch taskID {
+		case tkDone.ID:
+			return l.SetStatus(ctx, tkDone.ID, StatusCompleted, "worker", "finished in time")
+		case tkRenewed.ID:
+			return l.ExtendLease(ctx, tkRenewed.ID, 5*time.Minute)
+		}
+		return nil
+	}
+
+	n, err := l.ReapExpired(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("reaped = %d, want 1 (only tkStale)", n)
+	}
+	if len(notified) != 1 || notified[0] != tkStale.ID {
+		t.Fatalf("notified = %v, want [%s]", notified, tkStale.ID)
+	}
+
+	// tkDone must remain completed with no reaper EventError or submitted transition.
+	gotDone, evDone, err := l.Get(ctx, tkDone.ID)
+	if err != nil || gotDone.Status != StatusCompleted {
+		t.Fatalf("tkDone = %+v err=%v, want completed", gotDone, err)
+	}
+	for _, e := range evDone {
+		if e.Type == EventError {
+			t.Fatalf("tkDone unexpectedly got EventError: %+v", evDone)
+		}
+	}
+
+	// tkRenewed must remain working with its renewed lease and no reaper events.
+	gotRenewed, evRenewed, err := l.Get(ctx, tkRenewed.ID)
+	if err != nil || gotRenewed.Status != StatusWorking || gotRenewed.LeaseExpiresAt == nil {
+		t.Fatalf("tkRenewed = %+v err=%v, want working with lease", gotRenewed, err)
+	}
+	for _, e := range evRenewed {
+		if e.Type == EventError {
+			t.Fatalf("tkRenewed unexpectedly got EventError: %+v", evRenewed)
+		}
+	}
+
+	// tkStale must be submitted with EventError and EventStatusChange.
+	gotStale, evStale, err := l.Get(ctx, tkStale.ID)
+	if err != nil || gotStale.Status != StatusSubmitted {
+		t.Fatalf("tkStale = %+v err=%v, want submitted", gotStale, err)
+	}
+	hasErr := false
+	for _, e := range evStale {
+		if e.Type == EventError {
+			hasErr = true
+		}
+	}
+	if !hasErr {
+		t.Fatalf("tkStale missing EventError: %+v", evStale)
+	}
+}

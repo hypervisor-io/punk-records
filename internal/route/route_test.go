@@ -277,6 +277,26 @@ func TestLLMTieBreak(t *testing.T) {
 	}
 }
 
+func TestLLMTieCaseInsensitive(t *testing.T) {
+	r, l, _ := setup(t)
+	ctx := context.Background()
+	tk := submit(t, l, map[string]string{"severity": "critical"})
+
+	// Mixed-case candidate name matched against lowercase model output returns canonical candidate.
+	tie := &LLMTie{Client: &fakeTieClient{answer: " netops \n"}, Reg: r.reg}
+	got, err := tie.Pick(ctx, tk, []string{"AppOps", "NetOps"})
+	if err != nil || got != "NetOps" {
+		t.Fatalf("Pick(mixed-case candidate) = (%q, %v), want (%q, nil)", got, err, "NetOps")
+	}
+
+	// Uppercase model output matched against lowercase candidate returns canonical candidate.
+	tie.Client = &fakeTieClient{answer: "NETWORK"}
+	got, err = tie.Pick(ctx, tk, []string{"application", "network"})
+	if err != nil || got != "network" {
+		t.Fatalf("Pick(uppercase answer) = (%q, %v), want (%q, nil)", got, err, "network")
+	}
+}
+
 func TestPropensityLogging(t *testing.T) {
 	r, l, db := setup(t)
 	ctx := context.Background()

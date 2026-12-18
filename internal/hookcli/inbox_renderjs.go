@@ -593,7 +593,7 @@ const inboxBridgeCoreJS = `
         if (!st.registrationPromise) {
           st.registrationPromise = punkFetch("/v1/namespaces/" + encodeURIComponent(st.ns) + "/members", {
             method: "POST",
-            body: JSON.stringify({ agent: st.agent, role: "satellite" }),
+            body: JSON.stringify({ agent: st.agent, role: "satellite", preserve_role: true }),
             signal: st.abortController.signal,
           });
         }

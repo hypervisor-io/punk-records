@@ -45,10 +45,10 @@ const wakeHookTimeout = claudeInboxTimeout
 // mirrors punkInboxHookCommand so the two entries read alike in a
 // settings file; action is the only wake-specific token.
 func punkWakeHookCommand(punkPath, client, action, serverURL, ns string) string {
-	cmd := fmt.Sprintf("%s hook wake --client %s --action %s", quotePunkPath(punkPath), client, action)
-	cmd += " --url " + serverURL
+	cmd := fmt.Sprintf("%s hook wake --client %s --action %s", ShellQuote(punkPath), client, action)
+	cmd += " --url " + ShellQuote(serverURL)
 	if ns != "" {
-		cmd += " --ns " + ns
+		cmd += " --ns " + ShellQuote(ns)
 	}
 	return cmd + " --messaging"
 }
@@ -61,47 +61,7 @@ func punkWakeHookCommand(punkPath, client, action, serverURL, ns string) string 
 // The --action/--url/--ns values are deliberately NOT pinned: a stale
 // entry from an older punk version is still ours and gets replaced.
 func isPunkManagedWake(cmd, punkPath, client string) bool {
-	from := " --client " + client
-	if idx := strings.Index(cmd, punkPath); idx >= 0 {
-		rest := cmd[idx+len(punkPath):]
-		rest = strings.TrimPrefix(rest, `"`)
-		const tok = " hook wake"
-		if strings.HasPrefix(rest, tok) {
-			after := rest[len(tok):]
-			if strings.HasPrefix(after, from) {
-				tail := after[len(from):]
-				if tail == "" {
-					return true
-				}
-				switch tail[0] {
-				case ' ', '\t':
-					return true
-				}
-			}
-		}
-	}
-
-	marker := "punk hook wake" + from
-	idx := strings.Index(cmd, marker)
-	if idx < 0 {
-		return false
-	}
-	if idx != 0 {
-		switch cmd[idx-1] {
-		case '/', '\\', '"':
-		default:
-			return false
-		}
-	}
-	tail := cmd[idx+len(marker):]
-	if tail != "" {
-		switch tail[0] {
-		case ' ', '\t':
-		default:
-			return false
-		}
-	}
-	return true
+	return matchPunkCommand(cmd, punkPath, " hook wake", " --client "+client)
 }
 
 // isPunkManagedWakeGroup reports whether every handler in group is a

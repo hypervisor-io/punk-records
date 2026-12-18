@@ -19,6 +19,9 @@ import (
 // state. Clients can then poll tasks/get or resubscribe.
 const a2aBlockTimeout = 30 * time.Second
 
+// a2aKeepalive controls SSE ping frequency and periodic credential revalidation.
+var a2aKeepalive = 15 * time.Second
+
 // handleA2A is the single JSON-RPC 2.0 endpoint for the A2A protocol.
 // Streaming methods (message/stream, tasks/resubscribe) upgrade to SSE;
 // all others answer with a JSON-RPC response.
@@ -65,6 +68,14 @@ func (s *Server) a2aMessageSend(w http.ResponseWriter, r *http.Request, req a2a.
 	if err := json.Unmarshal(req.Params, &p); err != nil {
 		writeRPCError(w, req.ID, a2a.ErrInvalidParams, "invalid params", nil)
 		return
+	}
+	if p.Configuration != nil && p.Configuration.Blocking {
+		slots, ok := s.acquireStream(r, "", "a2a-wait")
+		if !ok {
+			writeRateLimited(w, "too many concurrent waits")
+			return
+		}
+		defer s.releaseStream(slots)
 	}
 	t, rerr := s.a2aIngest(r.Context(), p)
 	if rerr != nil {
@@ -202,6 +213,12 @@ func (s *Server) a2aMessageStream(w http.ResponseWriter, r *http.Request, req a2
 		writeRPCError(w, req.ID, a2a.ErrInvalidParams, "invalid params", nil)
 		return
 	}
+	slots, ok := s.acquireStream(r, "", "a2a-stream")
+	if !ok {
+		writeRateLimited(w, "too many concurrent streams")
+		return
+	}
+	defer s.releaseStream(slots)
 	if s.bus == nil {
 		writeRPCError(w, req.ID, a2a.ErrUnsupportedOperation, "streaming not wired", nil)
 		return
@@ -223,6 +240,12 @@ func (s *Server) a2aResubscribe(w http.ResponseWriter, r *http.Request, req a2a.
 		writeRPCError(w, req.ID, a2a.ErrInvalidParams, "invalid params: id required", nil)
 		return
 	}
+	slots, ok := s.acquireStream(r, "", "a2a-stream")
+	if !ok {
+		writeRateLimited(w, "too many concurrent streams")
+		return
+	}
+	defer s.releaseStream(slots)
 	if s.bus == nil {
 		writeRPCError(w, req.ID, a2a.ErrUnsupportedOperation, "streaming not wired", nil)
 		return
@@ -245,6 +268,19 @@ func (s *Server) a2aStream(w http.ResponseWriter, r *http.Request, id json.RawMe
 		writeRPCError(w, id, a2a.ErrInternal, "streaming unsupported", nil)
 		return
 	}
+	// Fetch the initial snapshot before committing SSE headers so errors answer
+	// with a normal JSON-RPC error instead of unframed JSON inside text/event-stream.
+	tk, evs, err := s.ledger.Get(r.Context(), taskID)
+	if err != nil {
+		writeRPCError(w, id, a2a.ErrInternal, err.Error(), nil)
+		return
+	}
+	keyID := verifiedKeyID(r)
+	if !s.credentialActive(r.Context(), keyID) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credential revoked"})
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
@@ -263,12 +299,6 @@ func (s *Server) a2aStream(w http.ResponseWriter, r *http.Request, id json.RawMe
 		return true
 	}
 
-	// initial snapshot + any artifacts that already exist
-	tk, evs, err := s.ledger.Get(r.Context(), taskID)
-	if err != nil {
-		writeRPCError(w, id, a2a.ErrInternal, err.Error(), nil)
-		return
-	}
 	snap := a2a.TaskFromLedger(tk, evs, 0)
 	for _, a := range snap.Artifacts {
 		sentArtifacts[a.ArtifactID] = true
@@ -280,10 +310,20 @@ func (s *Server) a2aStream(w http.ResponseWriter, r *http.Request, id json.RawMe
 		return
 	}
 
+	keep := time.NewTicker(a2aKeepalive)
+	defer keep.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keep.C:
+			if !s.credentialActive(r.Context(), keyID) {
+				return
+			}
+			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+				return
+			}
+			fl.Flush()
 		case e, open := <-events:
 			if !open {
 				return
@@ -291,9 +331,12 @@ func (s *Server) a2aStream(w http.ResponseWriter, r *http.Request, id json.RawMe
 			if e.Kind != "task_status" || e.Key != taskID {
 				continue
 			}
+			if !s.credentialActive(r.Context(), keyID) {
+				return
+			}
 			// new artifacts (findings) since last tick
-			if _, latest, err := s.ledger.Get(r.Context(), taskID); err == nil {
-				a2aTask := a2a.TaskFromLedger(tk, latest, 0)
+			if latestTk, latest, err := s.ledger.Get(r.Context(), taskID); err == nil {
+				a2aTask := a2a.TaskFromLedger(latestTk, latest, 0)
 				for _, a := range a2aTask.Artifacts {
 					if sentArtifacts[a.ArtifactID] {
 						continue

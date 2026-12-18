@@ -110,25 +110,6 @@ func (s *Server) authorizeResolved(w http.ResponseWriter, r *http.Request, ns st
 	return false
 }
 
-// readableNamespaces keeps only the namespaces subject may read;
-// without an authorizer the input passes through unchanged. Used by
-// aggregate surfaces (brain snapshot/events) that enumerate many
-// regions at once: unreadable regions are omitted, never denied
-// wholesale.
-func (s *Server) readableNamespaces(ctx context.Context, subject string, namespaces []string) []string {
-	az := s.authorizer()
-	if az == nil {
-		return namespaces
-	}
-	kept := make([]string, 0, len(namespaces))
-	for _, ns := range namespaces {
-		if az.Allow(ctx, subject, ns, authz.OpRead) {
-			kept = append(kept, ns)
-		}
-	}
-	return kept
-}
-
 // NamespaceGate decides namespace operations for one MCP session's
 // verified credential. The HTTP boundary (mcpAuthz below) injects a gate
 // bound to the API-key credential its auth middleware verified when the

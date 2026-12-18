@@ -69,12 +69,13 @@ func writeMessageErr(w http.ResponseWriter, err error) {
 }
 
 type registerMemberIn struct {
-	Agent string `json:"agent"`
-	Role  string `json:"role"`
+	Agent        string `json:"agent"`
+	Role         string `json:"role"`
+	PreserveRole bool   `json:"preserve_role,omitempty"`
 }
 
 // handleRegisterMember joins an agent to the namespace's region
-// (idempotent upsert, matching region.Register).
+// (idempotent upsert, matching region.Register or region.RegisterPreserveRole).
 func (s *Server) handleRegisterMember(w http.ResponseWriter, r *http.Request) {
 	if !s.sendLimiter.allow(r.RemoteAddr) {
 		writeRateLimited(w, "rate limited")
@@ -90,7 +91,13 @@ func (s *Server) handleRegisterMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("api: agent is required"))
 		return
 	}
-	if err := s.region.Register(r.Context(), ns, in.Agent, in.Role); err != nil {
+	var err error
+	if in.PreserveRole {
+		err = s.region.RegisterPreserveRole(r.Context(), ns, in.Agent, in.Role)
+	} else {
+		err = s.region.Register(r.Context(), ns, in.Agent, in.Role)
+	}
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

@@ -52,9 +52,9 @@ func (l *LLMTie) Pick(ctx context.Context, t *task.Task, candidates []string) (s
 	if err != nil {
 		return "", err
 	}
-	answer := strings.ToLower(strings.TrimSpace(res.Content))
+	answer := strings.TrimSpace(res.Content)
 	for _, name := range candidates {
-		if answer == name {
+		if strings.EqualFold(answer, name) {
 			return name, nil
 		}
 	}

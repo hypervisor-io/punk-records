@@ -117,10 +117,11 @@ func TestCommandFrontmatterValid(t *testing.T) {
 					t.Fatal("missing YAML frontmatter boundaries")
 				}
 				var front struct {
-					Name        string         `yaml:"name"`
-					Description string         `yaml:"description"`
-					Version     string         `yaml:"version"`
-					Metadata    map[string]any `yaml:"metadata"`
+					Name         string         `yaml:"name"`
+					Description  string         `yaml:"description"`
+					ArgumentHint string         `yaml:"argument-hint"`
+					Version      string         `yaml:"version"`
+					Metadata     map[string]any `yaml:"metadata"`
 				}
 				decoder := yaml.NewDecoder(strings.NewReader(parts[1]))
 				decoder.KnownFields(true)
@@ -129,6 +130,13 @@ func TestCommandFrontmatterValid(t *testing.T) {
 				}
 				if front.Name != tg.Name || front.Description == "" || len(front.Description) > 1024 || strings.Contains(front.Description, "\n") {
 					t.Fatalf("invalid command metadata: %+v", front)
+				}
+				if agent == "claude-code" {
+					if front.ArgumentHint == "" {
+						t.Fatalf("claude-code %s missing argument-hint", tg.Name)
+					}
+				} else if front.ArgumentHint != "" {
+					t.Fatalf("argument-hint leaked to %s: %q", agent, front.ArgumentHint)
 				}
 				if tg.Opts.Hermes {
 					if front.Version != "1.0.0" || front.Metadata["hermes"] == nil {
@@ -189,6 +197,12 @@ func TestCommandBodiesCallMCPTools(t *testing.T) {
 			}
 			if !strings.Contains(body, "[PUNK ROUTING]") {
 				t.Fatalf("%s/%s: body must point at the [PUNK ROUTING] block", agent, name)
+			}
+			if !strings.Contains(body, "Usage: "+commandRef(name)) {
+				t.Fatalf("%s/%s: body must document Usage with %s", agent, name, commandRef(name))
+			}
+			if !strings.Contains(body, "Namespace header") && !strings.Contains(body, "Namespace/Recipient/Text headers") {
+				t.Fatalf("%s/%s: body must tell the model to honor explicit namespace arguments/headers", agent, name)
 			}
 			// The neutral reference names both client forms, so a client
 			// still learns its own syntax from the shared text.

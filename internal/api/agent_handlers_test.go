@@ -1070,7 +1070,9 @@ func turnTestServer(t *testing.T, turnTokens int, inject []string) *Server {
 		clk = clk.Add(time.Millisecond)
 		return clk
 	}
-	return New(testLogger(), Deps{Memory: memory.New(db, now), TurnContextTokens: turnTokens, Inject: inject})
+	srv := New(testLogger(), Deps{Memory: memory.New(db, now), TurnContextTokens: turnTokens, Inject: inject})
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 // TestAgentTurnContext pins the mode=turn path: a
@@ -1780,5 +1782,65 @@ func TestAgentNamespaceBindingVisibility(t *testing.T) {
 	want := `{"namespace":"punk-pbs","bound":true,"set_by":"codex:operator","set_at":"` + info.SetAt + `","cwd_namespace":"agent-otherproj"}`
 	if body := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || body != want {
 		t.Fatalf("bound answer = %d %s, want 200 %s", rec.Code, body, want)
+	}
+}
+
+func TestAgentTurnContextConcurrentDistinctPIDsNoLostBookkeeping(t *testing.T) {
+	srv := turnTestServer(t, 600, nil)
+	ctx := context.Background()
+	const n = 8
+	factIDs := make([]string, n)
+	for i := 0; i < n; i++ {
+		f, err := srv.mem.Write(ctx, memory.WriteInput{
+			Namespace:  "agent-myproj",
+			Key:        fmt.Sprintf("/decisions/k%d", i),
+			Body:       fmt.Sprintf("unique token turnkey%d details", i),
+			Author:     "test",
+			Writer:     "test",
+			Importance: 0.8,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		factIDs[i] = f.ID
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	codes := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			rr := httptest.NewRecorder()
+			path := fmt.Sprintf("/v1/agent/context?cwd=/home/u/myproj&mode=turn&q=turnkey%d&sid=s1&pid=p%d", i, i)
+			srv.Router().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			codes[i] = rr.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("goroutine %d status = %d, want 200", i, code)
+		}
+	}
+
+	// All n distinct pids must survive in delivered-turns (no lost updates).
+	turns := srv.readDeliveredTurns(ctx, "agent-myproj", "s1")
+	for i := 0; i < n; i++ {
+		pid := fmt.Sprintf("p%d", i)
+		if !turns[pid] {
+			t.Fatalf("lost delivered turn %s under concurrent (ns,sid) writes: got %v", pid, turns)
+		}
+	}
+	// All n distinct fact IDs must survive in injected (no lost updates).
+	injected := srv.readInjectedIDs(ctx, "agent-myproj", "s1")
+	for i, id := range factIDs {
+		if !injected[id] {
+			t.Fatalf("lost injected fact id %s (turn %d) under concurrent (ns,sid) writes: got %v", id, i, injected)
+		}
 	}
 }

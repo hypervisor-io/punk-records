@@ -42,10 +42,9 @@ func (e *fenceBlockingExtractor) Extract(ctx context.Context, body string) ([]st
 	return []string{"NewGateway"}, nil
 }
 
-// fenceBlockingEmbedder blocks inside Embed on one exact text so the
+// fenceBlockingEmbedder blocks inside Embed on one exact keyed input so the
 // test can interleave a newer revision's complete stage run between the
-// stale worker's read and its derived writes; other texts (write-time
-// embedding uses the "key: <key>\n<body>" form) resolve immediately.
+// stale worker's read and its derived writes; other texts resolve immediately.
 type fenceBlockingEmbedder struct {
 	blockOn string
 	vec     map[string][]float32
@@ -60,7 +59,11 @@ func (e *fenceBlockingEmbedder) Embed(ctx context.Context, texts []string) ([][]
 		close(e.started)
 		select {
 		case <-e.release:
-			return [][]float32{e.vec[e.blockOn]}, nil
+			key := e.blockOn
+			if strings.HasPrefix(key, "key: ") {
+				key = key[strings.IndexByte(key, '\n')+1:]
+			}
+			return [][]float32{e.vec[key]}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -319,7 +322,7 @@ func TestStaleEmbedWorkerFencedAtWriteBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	emb := &fenceBlockingEmbedder{
-		blockOn: "old-body",
+		blockOn: embedText("/f", "old-body"),
 		vec: map[string][]float32{
 			"old-body": {1, 0, 0},
 			"new-body": {0, 1, 0},

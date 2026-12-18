@@ -375,3 +375,253 @@ test('consBadge marks archives and consolidated namespaces, escaping nothing rem
   const later = new Date(Date.now() - 60000).toISOString();
   assert.match(c.consBadge({ name: 'p', consolidated_at: at, last_write: later }), /new writes since/);
 });
+
+test('new overview data replaces the rail snapshot outside the overview view', async () => {
+  vm.runInContext('authed = true', sandbox);
+  c.setNS('billing');
+  sandbox.fetch = async () => okJSON({ namespaces: [{ name: 'billing', facts: 99 }] });
+  await vm.runInContext('loadOverview()', sandbox);
+  assert.match(c.nsHeader(), />99</);
+});
+
+test('drawer controls are inert when closed at phone width', () => {
+  const rail = makeEl(), old = sandbox.document.querySelector;
+  sandbox.document.querySelector = sel => sel === '#rail' ? rail : old(sel);
+  sandbox.window.innerWidth = 390;
+  vm.runInContext('closeRail()', sandbox);
+  assert.equal(rail.inert, true);
+  vm.runInContext('openRail()', sandbox);
+  assert.equal(rail.inert, false);
+  sandbox.document.querySelector = old;
+  sandbox.window.innerWidth = 1280;
+});
+
+test('board requests one snapshot and updates the sidebar count', async () => {
+  const calls = [];
+  vm.runInContext("authed = true; namespaces = [{name:'billing'}]", sandbox);
+  c.setNS('billing');
+  sandbox.fetch = async path => {
+    calls.push(path);
+    return okJSON({counts:{total:2,done:1,pending:1},tasks:[{id:'R2',state:'pending'}]});
+  };
+  await vm.runInContext('loadBoardTable()', sandbox);
+  assert.equal(calls.length,1);
+  assert.match(calls[0], /columns=1/);
+  assert.equal(vm.runInContext('namespaces[0].task_counts.done',sandbox),1);
+});
+
+test('dependency hints name the outstanding prerequisite without markup', () => {
+  const html = c.kanbanHTML([{st:'pending',label:'Pending',dot:'bg-line',b:{tasks:[{id:'R2',state:'pending',depends_on:['<R1>']}]}}]);
+  assert.match(html, /&lt;R1&gt;/);
+});
+
+test('approval review shows the exact change and associated evidence as text', () => {
+  const html = vm.runInContext(`proposalHTML({target:'adjust_pool',action_class:'config_change',params:'{"oldLimit":25,"newLimit":125,"cluster":"<test>"}',task_id:'abc'}, {task:{agent_name:'reviewer'},events:[{type:'finding',seq:1,payload:{reason:'<why>'}}]})`,sandbox);
+  assert.match(html,/oldLimit/);
+  assert.match(html,/125/);
+  assert.match(html,/&lt;test&gt;/);
+  assert.match(html,/&lt;why&gt;/);
+  assert.doesNotMatch(html,/<test>|<why>/);
+});
+
+test('history and handoffs render untrusted keys and agent data as text', () => {
+  const detail = vm.runInContext(`historyHTML('/a', {revisions:[{body:'<img>',writer:'r',source_ref:'<doc>'}],links:[{from_key:'/a',to_key:'/<b>',link_type:'derived_from'}]},0)`,sandbox);
+  assert.match(detail,/&lt;img&gt;/);
+  assert.match(detail,/&lt;doc&gt;/);
+  assert.match(detail,/&lt;b&gt;/);
+  const log = vm.runInContext(`handoffHTML([{actor:'<alice>',kind:'sent',key:'/tasks/A',peer:'bob',detail:'<text>'}])`,sandbox);
+  assert.match(log,/&lt;alice&gt;/);
+  assert.match(log,/&lt;text&gt;/);
+});
+
+test('proposal review names the requester and preserves exact parameter digits', () => {
+  const html = vm.runInContext(`proposalHTML({id:'p',params:'{"oldLimit":25,"newLimit":125,"id":9007199254740993}',task_id:'abc'},
+    {task:{},events:[{type:'proposal',actor:'agent:<source>',payload:{proposal_id:'p'}}]})`,sandbox);
+  assert.match(html,/Requester.*agent:&lt;source&gt;/);
+  assert.match(html,/25 → 125/);
+  assert.match(html,/9007199254740993/);
+  assert.doesNotMatch(html,/9007199254740992/);
+});
+
+test('a cached overview cannot reverse fresher board totals', async () => {
+  const stamp = '2026-07-06T00:03:00Z';
+  sandbox.fetch = async () => okJSON({now:stamp,totals:{tasks:2,tasks_open:2},namespaces:[{name:'billing',tasks:2,task_counts:{pending:2,done:0}}]});
+  await vm.runInContext('loadOverview()',sandbox);
+  vm.runInContext("applyBoardCounts('billing',{total:2,done:1,pending:1})",sandbox);
+  await vm.runInContext('loadOverview()',sandbox);
+  assert.equal(vm.runInContext('namespaces[0].task_counts.done',sandbox),1);
+  assert.equal(vm.runInContext('overview.totals.tasks_open',sandbox),1);
+  sandbox.fetch = async () => okJSON({now:stamp,totals:{},namespaces:[]});
+  await vm.runInContext('loadOverview()',sandbox);
+  assert.equal(vm.runInContext('namespaces.length',sandbox),0);
+});
+
+test('loadConsolidatedSummary avoids prefix shadowing with limit=20 and exactFact', async () => {
+  const els = new Map();
+  const origQS = sandbox.document.querySelector;
+  sandbox.document.querySelector = sel => { if (!els.has(sel)) els.set(sel, makeEl()); return els.get(sel); };
+  try {
+    c.setNamespaces([{ name: 'ns-a', consolidated_at: '2026-10-28T10:00:00Z' }]);
+    c.setNS('ns-a');
+    let askedPath = '';
+    sandbox.fetch = async path => {
+      askedPath = path;
+      return okJSON({
+        facts: [
+          { key: '/consolidated/summary-draft', body: 'wrong draft' },
+          { key: '/consolidated/summary', body: 'real summary' },
+        ],
+      });
+    };
+    await c.loadConsolidatedSummary();
+    assert.match(askedPath, /limit=20&prefix=%2Fconsolidated%2Fsummary/);
+    const html = els.get('#memSummary').innerHTML;
+    assert.match(html, /real summary/);
+    assert.doesNotMatch(html, /wrong draft/);
+  } finally {
+    sandbox.document.querySelector = origQS;
+  }
+});
+
+test('stale-namespace mid-flight responses are discarded across memory, messages, and agents', async () => {
+  const els = new Map();
+  const origQS = sandbox.document.querySelector;
+  sandbox.document.querySelector = sel => { if (!els.has(sel)) els.set(sel, makeEl()); return els.get(sel); };
+  try {
+    c.setNamespaces([{ name: 'ns-1' }, { name: 'ns-2' }]);
+
+    // loadMemory
+    c.setNS('ns-1');
+    sandbox.document.querySelector('#memList').innerHTML = 'sentinel';
+    sandbox.fetch = async path => {
+      if (path.includes('/recent')) { c.setNS('ns-2'); return okJSON({ facts: [{ key: '/stale', body: 'old' }] }); }
+      return okJSON({ facts: [] });
+    };
+    await c.loadMemory();
+    assert.equal(els.get('#memList').innerHTML, 'sentinel', 'stale loadMemory must not overwrite DOM');
+
+    // refreshMessageLog + mergeNewestPage empty page
+    c.setMsgLog([{ id: 'm1', seq: 10, sender: 'a', recipient: 'b', body: 'stale' }]);
+    c.mergeNewestPage([]);
+    assert.equal(c.getMsgLog().length, 0, 'empty newest page clears stale msgLog');
+
+    c.setNS('ns-1');
+    c.setMsgLog([{ id: 'keep', seq: 5, sender: 'a', recipient: 'b', body: 'keep' }]);
+    sandbox.fetch = async () => {
+      c.setNS('ns-2');
+      return okJSON({ messages: [{ id: 'stale-msg', seq: 99, sender: 'x', recipient: 'y', body: 'bad' }] });
+    };
+    const ok = await c.refreshMessageLog();
+    assert.equal(ok, false);
+    assert.deepEqual(c.getMsgLog().map(m => m.id), ['keep'], 'stale refreshMessageLog must not mutate msgLog');
+
+    // loadOlderMessages
+    c.setNS('ns-1');
+    c.setMsgExhausted(false);
+    c.setMsgNextBefore(5);
+    sandbox.fetch = async () => {
+      c.setNS('ns-2');
+      return okJSON({ messages: [{ id: 'stale-older', seq: 1, sender: 'x', recipient: 'y', body: 'bad' }] });
+    };
+    await c.loadOlderMessages();
+    assert.deepEqual(c.getMsgLog().map(m => m.id), ['keep'], 'stale loadOlderMessages must not mutate msgLog');
+
+    // loadAgentsView
+    c.setNS('ns-1');
+    sandbox.fetch = async path => {
+      if (path.includes('/members')) { c.setNS('ns-2'); return okJSON({ members: [{ agent: 'stale-agent' }] }); }
+      return okJSON({ messages: [] });
+    };
+    await c.loadAgentsView();
+    assert.equal(c.getAgentsMembers().length, 0, 'stale loadAgentsView must not overwrite agentsMembers');
+  } finally {
+    sandbox.document.querySelector = origQS;
+  }
+});
+
+test('agentsUnread uses prototypeless map safe against toString/constructor/__proto__ keys', async () => {
+  c.setNamespaces([{ name: 'ns-proto' }]);
+  c.setNS('ns-proto');
+  sandbox.fetch = async path => {
+    if (path.includes('/members')) return okJSON({ members: [{ agent: 'toString' }, { agent: 'constructor' }] });
+    if (path.includes('/messages/log')) {
+      return okJSON({
+        messages: [
+          { id: '1', seq: 1, sender: 'a', recipient: 'toString', acked_at: '' },
+          { id: '2', seq: 2, sender: 'a', recipient: 'constructor', acked_at: '' },
+          { id: '3', seq: 3, sender: 'a', recipient: '__proto__', acked_at: '' },
+        ],
+      });
+    }
+    return okJSON({ diagnostics: [] });
+  };
+  await c.loadAgentsView();
+  const unread = c.getAgentsUnread();
+  assert.equal(Object.getPrototypeOf(unread), null);
+  assert.equal(unread.toString, 1);
+  assert.equal(unread.constructor, 1);
+  assert.equal(unread['__proto__'], 1);
+  assert.equal(({}).polluted, undefined);
+});
+
+test('decide, taskAct, and showTask surface API errors in the UI without wiping tables or rejecting', async () => {
+  const makeContainer = html => {
+    const el = makeEl();
+    el.innerHTML = html;
+    el.children = [];
+    el.attrs = {};
+    el.setAttribute = (k, v) => { el.attrs[k] = v; };
+    el.prepend = child => { el.children.unshift(child); };
+    el.querySelector = sel => sel === '[data-action-err]'
+      ? (el.children.find(ch => ch.attrs && '[data-action-err]' === `[${Object.keys(ch.attrs)[0]}]`) || null)
+      : makeEl();
+    return el;
+  };
+  const origQS = sandbox.document.querySelector;
+  const origCE = sandbox.document.createElement;
+  sandbox.document.createElement = () => makeContainer('');
+  try {
+    const proposals = makeContainer('<table>existing proposals</table>');
+    const parked = makeContainer('<table>existing parked</table>');
+    const timeline = makeContainer('');
+    const map = new Map([['#approvalsProposals', proposals], ['#approvalsParked', parked], ['#tasksTimeline', timeline]]);
+    sandbox.document.querySelector = sel => map.has(sel) ? map.get(sel) : (sel.startsWith('#view-') ? makeEl() : null);
+
+    let msg = 'boom-1';
+    sandbox.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: msg }), text: async () => JSON.stringify({ error: msg }) });
+
+    await c.decide('p1', 'approved', 'Reviewed');
+    assert.equal(proposals.innerHTML, '<table>existing proposals</table>', 'table must not be wiped');
+    assert.equal(proposals.children.length, 1);
+    assert.match(proposals.children[0].textContent, /boom-1/);
+
+    msg = 'boom-2';
+    await c.decide('p1', 'rejected', 'Rejected');
+    assert.equal(proposals.children.length, 1, 'repeated errors reuse the same banner');
+    assert.match(proposals.children[0].textContent, /boom-2/);
+
+    await c.taskAct('t1', 'requeue');
+    assert.equal(parked.innerHTML, '<table>existing parked</table>', 'parked table must not be wiped');
+    assert.equal(parked.children.length, 1);
+    assert.match(parked.children[0].textContent, /boom-2/);
+
+    // When #approvalsParked is absent (e.g., Tasks view), taskAct falls back to #tasksTimeline.
+    map.delete('#approvalsParked');
+    await c.taskAct('t1', 'cancel');
+    assert.equal(timeline.children.length, 1);
+    assert.match(timeline.children[0].textContent, /boom-2/);
+
+    vm.runInContext("current = 'runtime'", sandbox);
+    await c.showTask('t1');
+    assert.match(timeline.innerHTML, /boom-2/);
+
+    // Missing DOM targets must not throw.
+    map.clear();
+    await c.decide('p1', 'approved', 'Reviewed');
+    await c.taskAct('t1', 'cancel');
+    await c.showTask('t1');
+  } finally {
+    sandbox.document.querySelector = origQS;
+    sandbox.document.createElement = origCE;
+  }
+});

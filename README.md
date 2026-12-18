@@ -78,7 +78,7 @@ The loop, in one line:
 | Principle | Mechanism |
 |---|---|
 | Deterministic-first | Routing, dedup, ledger, budgets, policy all run with `ai.enabled=false`. The model only adds judgment. |
-| Diagnosis-first | Agents hold read tools; every mutation becomes a **proposal** into a consumer's approval gate (approver != requester). |
+| Diagnosis-first | Agents propose mutations. The consumer enforces separation of requester and approver and controls execution. Punk records the review in the task ledger. |
 | Evidence or it did not happen | Findings must cite the exact `tool_call_seq` events behind them; the runtime rejects unsupported findings and demands correction. |
 | Budgets are hard | Token / tool-call / wall-time / subagent caps per task. Exhaustion parks the task `input_required` with the trail on the ledger. |
 | Everything audited | Every route, tool call, refusal, proposal, finding and status change is an append-only ledger event. OTel spans mirror it. |
@@ -172,12 +172,24 @@ tar xzf punk_*_linux_amd64.tar.gz && ./punk --version
 go install github.com/hypervisor-io/punk-records/cmd/punk@latest
 
 # 3. Container
-docker compose up            # or: docker build -t punk .
+docker compose up            # local server on http://127.0.0.1:9090
 ```
 
-One static binary, no CGO, no external services (SQLite by default).
+The binary uses SQLite by default. Local Compose needs no domain or TLS setup.
+Check the local profile with `docker compose config --quiet`.
 
 ## Quickstart
+
+Try `punk demo` after installation, or `make build && ./bin/punk demo` from
+a checkout. Two scripted workers share an in-memory SQLite database. The
+builder records a decision and claims a task. The reviewer sees its competing
+claim rejected, receives a handoff when the build finishes, then retrieves the
+decision to complete the dependent review. The command shows the original
+fact timestamp and elapsed time to cross-session recall and verified handoff
+for this local run. It checks each result and discards the database on exit. It needs no server, model, credentials or
+configuration.
+
+To start a persistent server, run the following commands from the checkout.
 
 ```sh
 make build                       # -> bin/punk
@@ -197,20 +209,40 @@ included): copy `punk.example.yaml` to `config.yaml`, set
 
 One punk, many machines.
 
-On the server:
+Set `PUNK_DOMAIN=punk.example.com` in the server's `.env`, using your public
+hostname. Start Punk on loopback, create the first key and save it securely.
+Then start Caddy.
 
-    docker compose --profile central up -d          # PUNK_DOMAIN=punk.example.com in .env
+    docker compose up -d punk
     docker compose exec punk punk apikey create --name alice --subject alice
+    docker compose --profile central up -d
+
+The central profile requires a domain and a 401 response from Punk's
+unauthenticated `/v1/session` endpoint. If the proxy exits, check
+`docker compose logs caddy punk`. The loopback profile needs no domain.
+
+For separate tenants, mount [deploy/central.yaml](deploy/central.yaml) as
+`/app/config.yaml:ro` in the `punk` service before startup. It enables
+deny-by-default namespace access. Grant each subject access with
+`punk authz grant` before connecting clients.
 
 On each developer machine (needs the punk binary; see Install):
 
     punk login --url https://punk.example.com --api-key prk_...
+    # Open a new shell so the project MCP entry can read PUNK_API_KEY.
     cd ~/src/billing
     punk connect claude-code --project --verify
 
-What that does: hooks and the MCP entry carry the bearer token from `~/.punk/credentials.json` (0600); the namespace is derived from the git remote, so every clone of `billing` on every machine shares `agent-billing-<hash>`; claims and registrations default to `<user>@<host>`; `--verify` proves the round trip from that machine. `punk namespace` prints what a directory maps to. Keep `/mcp` and `/v1` behind TLS: the token is a bearer credential.
+The hooks can use matching saved credentials. The project MCP entry reads
+`PUNK_API_KEY` from the client environment. Both use the namespace derived from
+the Git remote, so clones of `billing` share `agent-billing-<hash>`. Check it
+with `punk namespace`. Keep `/mcp` and `/v1` behind TLS to protect bearer tokens.
 
-Behind the central profile's Caddy reverse proxy every remote agent shares Caddy's IP, so set `http.trusted_proxies` to the CIDR Caddy connects from: the per-IP stream backstop (`messaging.stream_ip_limit`, default 256) then keys on the client IP Caddy forwards in `X-Forwarded-For` (rightmost non-trusted entry) instead of pooling the whole fleet on one address. The per-inbox cap (`messaging.stream_limit`, default 4) is unaffected — it already keys on subject + namespace + agent address.
+Compose sets `PUNK_HTTP_TRUSTED_PROXIES` to the `punk-net` subnet
+(`172.28.0.0/24`). If you change the network, update the trusted range too.
+Punk uses the rightmost untrusted address in `X-Forwarded-For` for the
+per-IP stream limit. The per-inbox limit still applies to each subject,
+namespace and agent address.
 
 ## Using Postgres
 
@@ -252,16 +284,19 @@ config, so migrations run against Postgres and the coordinator serves from
 it:
 
 ```sh
-punk migrate up      --config config.yaml   # runs the Postgres migrations
-punk validate specs  --config config.yaml
+punk migrate --config config.yaml up        # runs the Postgres migrations
+punk validate specs
 punk serve           --config config.yaml   # API + /mcp on :9090
 ```
 
-`punk migrate status --config config.yaml` shows the applied version;
-`punk migrate down --config config.yaml` rolls back one step. Everything
-else (memory, regions, MCP, agents, export/import) behaves identically —
-only the storage engine changes. Move an existing SQLite brain over with
-`punk export` → `punk import` against the Postgres-configured binary.
+`punk migrate --config config.yaml status` shows the applied version;
+`punk migrate --config config.yaml down` rolls back one step. To move a namespace, export it from the source, import it
+into an empty destination, then compare the destination with the original
+export before switching clients. Use `punk verify --config destination.yaml
+--ns repo-main < repo-main.jsonl`. A namespace transfer covers memory history
+and links. Use `punk backup --out snapshot.db` and `punk verify --backup
+snapshot.db` for a SQLite snapshot. See [Transfer and verify memory](docs/transfer.md)
+for the full procedure and the limits of legacy exports.
 
 ## Use as agent memory
 
@@ -280,9 +315,37 @@ punk connect claude-code  # or cursor, opencode, pi, antigravity, copilot, herme
 
 Inside an MCP session, `whoami` shows the default namespace and routing identity. Tools that accept an omitted namespace resolve it from the header, advertised workspace root, then server default; inspect the tool schema rather than assuming every parameter is optional. Hooks and project pins can resolve differently. Pass an agreed coordination namespace explicitly. Registration creates region membership on demand but, under enforced HTTP authorization, requires a write grant first; it neither grants access nor changes the MCP defaults. `search_skills` and `load_skill` have a separate skill-index default and may need a separate read grant. `remember_many` writes up to 200 facts; `remember_document` accepts text or source sections, and a local path on stdio only. Subscribe to `punk://memory/<namespace>/<prefix>` to be notified of changes without polling.
 
-Agent messaging is opt-in: enable server `messaging.enabled` (or `PUNK_MESSAGING=1`), then `punk connect <subprocess-client> --messaging`. Pi/OpenCode/OpenClaw use ordinary connect plus runtime `PUNK_MESSAGING=1`, not a connect flag. Message tools use explicit session addresses and namespace/sender arguments, which can differ from MCP identity defaults. `list_region_members` orders live inboxes first (`listening`, `last_seen_at`; `active_only: true` filters); stale memberships expire under the server's configured policy. To join, call **`join`** once with your session's actual address, the authorized namespace and a role: it registers the address, binds its inbox, and returns the address, the namespace and the active peers with a delivery tier each (`live` = a bridge stream is listening now, `catch_up` = delivery waits for that client's next hook, read or await). Pass the address from the `[PUNK ROUTING]` block every context-capable client receives on each prompt; with no address `join` mints a stable `<client>:<random>` one for the MCP session, and that minted address has **no hook reader** - receive with `read_messages`/`await_messages`. The register+bind half needs a write grant; the peer listing rides the read grant and degrades to a note without one. See [joining a region](docs/agent-messaging.md#joining-a-region) and [dynamic binding](docs/agent-messaging.md#dynamic-inbox-binding) for pin precedence and delivery timing. The server switch hides MCP message tools, not authorized HTTP routes. Reading, ACK, task completion and review approval are separate operations.
+Agent messaging is opt-in. Enable `messaging.enabled` or `PUNK_MESSAGING=1`
+on the server and restart it. Use `punk connect <client> --messaging --verify`
+for subprocess clients and OpenCode. OpenCode saves this default in its plugin.
+Omit the flag to keep the current setting or use `--messaging=false` to turn
+the default off. A nonempty `PUNK_MESSAGING` in OpenCode's environment
+overrides the default, with `1` enabling delivery. Pi and OpenClaw use
+`PUNK_MESSAGING=1` in the running client.
 
-The same six punk commands ship as native command files for every client that has a command surface (slash commands, or Codex's `$` form) alongside the `punk-memory`/`punk-plan` skills: `punk-join` (register + bind + report), `punk-peers`, `punk-send`, `punk-inbox`, `punk-handoff` and `punk-consolidate <namespace>` (summarize a namespace, then archive everything but the summary and open work into `<namespace>-archive-YYYYMMDD`; undo with `punk archive-restore`). Each is one file with the shared P2-A body, so the prose cannot drift between clients. The messaging MCP server also exposes them as prompts.
+Message tools use explicit session addresses and namespace/sender arguments, which can differ from MCP identity defaults. `list_region_members` orders live inboxes first (`listening`, `last_seen_at`; `active_only: true` filters); stale memberships expire under the server's configured policy. To join, call **`join`** once with your session's actual address, the authorized namespace and a role: it registers the address, binds its inbox, and returns the address, the namespace and the active peers with a delivery tier each (`live` = a bridge stream is listening now, `catch_up` = delivery waits for that client's next hook, read or await). Pass the address from the `[PUNK ROUTING]` block every context-capable client receives on each prompt; with no address `join` mints a stable `<client>:<random>` one for the MCP session, and that minted address has **no hook reader** - receive with `read_messages`/`await_messages`. The register+bind half needs a write grant; the peer listing rides the read grant and degrades to a note without one. See [joining a region](docs/agent-messaging.md#joining-a-region) and [dynamic binding](docs/agent-messaging.md#dynamic-inbox-binding) for pin precedence and delivery timing. The server switch hides MCP message tools, not authorized HTTP routes. Reading, ACK, task completion and review approval are separate operations.
+
+### Agent commands and MCP prompts
+
+Use `/punk-join billing reviewer` to register in `billing` as a reviewer.
+Codex uses `$punk-join billing reviewer`. An explicit namespace overrides
+the session default. Brackets indicate optional arguments. Omit the
+brackets and angle brackets when entering a command.
+
+| Command | MCP prompt | MCP arguments |
+|---|---|---|
+| `/punk-join [namespace] [role]` | `join` | `[namespace] [role]` |
+| `/punk-peers [namespace]` | `peers` | `[namespace]` |
+| `/punk-send [namespace] <recipient> <message>` | `send` | `[namespace] recipient text` |
+| `/punk-inbox [namespace] [message-id]` | `inbox` | `[namespace] [id]` |
+| `/punk-handoff [namespace] <recipient> <task>` | `handoff` | `[namespace] recipient text` |
+| `/punk-consolidate <namespace>` | `consolidate` | `namespace` |
+
+Get the recipient’s exact address from `/punk-peers`. Use the message ID
+to retrieve an acknowledged message while it is still retained.
+Consolidation asks for approval before archiving history. It keeps the
+summary and open work in the original namespace. Use `punk archive-restore`
+to restore archived records.
 
 Long-lived operations are capped per inbox, not per host: `messaging.stream_limit` (default 4) bounds concurrent streams and `await_messages` waits for one verified subject + namespace + address, with a loose per-IP backstop (`messaging.stream_ip_limit`, default 256) behind it - set `http.trusted_proxies` when a reverse proxy fronts the server. Request bodies are capped (`http.max_body_bytes`, default 8 MiB) and the send/register endpoints are rate limited per IP (`http.rate_limit_rps`/`burst`). See [request limits](docs/agent-messaging.md#request-limits-and-bind-safety) and [CONFIG.md](docs/CONFIG.md).
 
@@ -290,38 +353,61 @@ You do not have to register before your first message: the first `send_message`,
 
 Two operational notes. `punk serve` prints a loud **open-bind warning** when it is about to listen on a non-loopback address with zero API keys - that is bootstrap pass-through for anyone who can reach the host; create a key or bind loopback. And credentials are never leaked by convenience: a saved key is never sent over plain `http` to a non-loopback host, and a literal key is never embedded in a **project-scoped** config (`--project`, or a `--config`/`--home` target inside a git work tree and not gitignored) - those get the host's env reference to `PUNK_API_KEY` plus a printed note instead. Global configs still embed the key at mode 0600 so GUI launches authenticate. See the [credential contract](docs/client-credentials.md).
 
-| Target | Capture hooks | In-session tools | Where the tools come from |
-| --- | --- | --- | --- |
-| claude-code | settings.json | MCP | `~/.claude.json` or `.mcp.json`, `mcp__punk` permission |
-| cursor | hooks.json | MCP | `~/.cursor/mcp.json` or `.cursor/mcp.json` |
-| opencode | plugin | MCP | `opencode.json` `mcp.punk` |
-| copilot | hooks.json | MCP | `~/.copilot/mcp-config.json` |
-| antigravity | hooks.json | MCP | `~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json` |
-| hermes | config.yaml hooks (CLI/Gateway) or the generated plugin (Desktop) | MCP | `~/.hermes/config.yaml` `mcp_servers.punk`; plugin at `$HERMES_HOME/plugins/punk-memory` |
-| openclaw | plugin | MCP | `config.json` `mcp.servers.punk` |
-| codex | hooks.json (`[features] hooks = true`) | MCP | `$CODEX_HOME/config.toml` `[mcp_servers.punk]` inside a punk-managed block |
-| cline | native event files | MCP | `~/.cline/data/settings/cline_mcp_settings.json`, `type:streamableHttp`; `CLINE_MCP_SETTINGS_PATH` overrides |
-| pi | extension | extension tools | `punk_whoami`, `punk_recall`, `punk_search`, `punk_remember` in the same extension file |
+| Target | Capture hooks | In-session tools | Configuration | Scope and verification | Inbox opt-in |
+| --- | --- | --- | --- | --- | --- |
+| claude-code | settings.json | MCP | `~/.claude.json` or `.mcp.json`, `mcp__punk` permission | `--project`, `--verify` | `--messaging`, `--wake` |
+| cursor | hooks.json | MCP | `~/.cursor/mcp.json` or `.cursor/mcp.json` | `--project`, `--verify` | `--messaging` |
+| opencode | plugin | MCP | `opencode.json` or `opencode.jsonc`, `mcp.punk` | `--project`, `--verify` | `--messaging` or `PUNK_MESSAGING=1` |
+| copilot | hooks/punk.json | MCP | `~/.copilot/mcp-config.json`, `.copilot/mcp-config.json` or `$COPILOT_HOME/mcp-config.json` | `--project`, `--verify` | `--messaging` |
+| antigravity | hooks.json | MCP | `~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json` | `--project`, `--verify` | `--messaging` |
+| hermes | CLI/Gateway shell hooks and Desktop plugin | MCP | `~/.hermes/config.yaml`, `mcp_servers.punk` | `--config`, `--verify` | `--messaging` |
+| openclaw | plugin | MCP | `config.json`, `mcp.servers.punk` | `--home`, `--verify` | `PUNK_MESSAGING=1` |
+| codex | hooks.json, `[features] hooks = true` | MCP | `$CODEX_HOME/config.toml` or `.codex/config.toml`, `[mcp_servers.punk]` | `--project`, `--verify` | `--messaging`, `--wake` |
+| cline | native event files | MCP | `~/.cline/data/settings/cline_mcp_settings.json`, `CLINE_MCP_SETTINGS_PATH` or `--mcp-settings` | `--project`, `--verify` | `--messaging` |
+| pi | extension | HTTP | `punk_whoami`, `punk_recall`, `punk_search`, `punk_remember` in the extension | `--project`, `--verify` | `PUNK_MESSAGING=1` |
 
-The MCP connectors except Cline accept `--verify` (MCP round trip), `--no-mcp`, `--force`, `--api-key-env NAME`, `--agent NAME`, and `--no-skill`. Pi instead installs four native HTTP memory tools, not MCP: its `--verify` checks HTTP namespace resolution, and it has no `--no-mcp`, `--force`, `--api-key-env` or `--agent` flag. Global `punk connect <target>` is enough to install; `--project` optionally changes installation scope, not namespace permissions. Hermes (`--config`) and OpenClaw (`--home`) have no `--project` flag, so their scope is read from the target path: a config inside a git work tree that is not gitignored is treated as project-scoped for credential purposes. Cline supports `--project`, `--messaging`, `--no-mcp`, `--force`, `--api-key-env`, and `--agent`, but installs no skills and has no connect `--verify`; standalone `punk connect verify` probes the server, not its installed file hooks. Cline 4.1.20+ receives catch-up on TaskStart/UserPromptSubmit only, without stop continuation or idle wake. See [agent messaging](docs/agent-messaging.md#cline-file-hooks-catch-up-only).
+All MCP connectors support `--verify`, `--no-mcp`, `--force`, `--api-key-env NAME`,
+`--agent NAME` and `--no-skill`. Pi's `--verify` checks its HTTP namespace endpoint.
+Use `--project` to install in the current repository where supported. Hermes
+uses `--config` and OpenClaw uses `--home`. Cline installs native command skills
+and supports [catch-up delivery](docs/agent-messaging.md#cline-file-hooks-catch-up-only)
+on TaskStart and UserPromptSubmit in version 4.1.20 or later.
+
+### Check the connection
+
+```sh
+punk connect verify --messaging             # probe the server without writing client files
+punk connect opencode --messaging --verify  # install and check advertised capabilities
+punk doctor opencode --messaging            # inspect the installation, read-only
+```
+
+Replace `opencode` with any client in the table for `punk doctor`. Add
+`--project` to inspect a project installation. A failed check returns a nonzero
+exit code. A setup failure means installation could not finish. A verification
+failure after installation leaves the files in place. The MCP probe calls `whoami` with and without workspace roots and
+requires all four delivery tools when messaging is requested. Compare its
+namespaces with `whoami` in the actual session. For live delivery, check the
+[listener after joining](docs/agent-messaging.md#opencode-quickstart-enable-bind-verify).
+See [client diagnostics](docs/CONFIG.md#client-diagnostics) for the checks and limits.
 
 Every `punk connect <agent>` except Cline also installs two skills where that agent loads skills from (`~/.claude/skills`, `$CODEX_HOME/skills`, `~/.agents/skills` for OpenCode, Cursor, Copilot and OpenClaw, `~/.gemini/config/skills`, `~/.hermes/skills/memory`, `~/.pi/agent/skills`; `--project` writes the project-local equivalent). `punk-memory` teaches retrieval, capability discovery, namespace permissions, claims and task reporting. `punk-plan` covers planning and review; commits and delivery actions still require user authorization. Pi's skills distinguish its four memory tools from MCP-only claim operations. Files without the managed marker are preserved; retaining that marker allows regeneration of the whole file, including manual edits. Global Codex skill reconciliation additionally preserves differing existing copies. Back up custom content before refreshing. `punk skill print --agent <name> [--name punk-memory|punk-plan]` previews the render; `--messaging` adds optional messaging guidance and `--no-skill` skips installation during connect.
 
 <!-- codeops:trace repo=punk-records work_item=punk-agent-refresh-20261009 spec=docs/agent-messaging.md plan=agent-guidance test=internal/hookcli/agent_guidance_test.go doc=README.md -->
 
-Codex asks once to trust the punk hook; with API keys enabled, export `PUNK_API_KEY` in the shell that starts Codex because Codex reads bearer tokens from the environment, not from a file.
+Codex asks once to trust the punk hook. Project installs read `PUNK_API_KEY` from the process environment. Global installs may use a private static header for Desktop launches.
 
 | Agent | Wire up | Capture | Context injection |
 |---|---|---|---|
 | Claude Code | `punk connect claude-code` | hooks (SessionStart, UserPromptSubmit, PostToolUse, Stop) | native: SessionStart's `additionalContext` |
-| Cursor | `punk connect cursor` | a `hooks.json` merge (six events; `beforeSubmitPrompt` answers `{"continue":true}`) | a project rules file via `--project`, otherwise paste into Cursor Settings -> Rules; also needs the punk MCP server registered in Cursor for `recall`/`remember` (once API keys exist, add a `headers: { "Authorization": "Bearer <key>" }` entry alongside `url` in `mcp.json`) |
+| Cursor | `punk connect cursor` | a hooks.json merge covering six events and a Punk MCP entry | a project rules file with `--project`, otherwise paste into Cursor Settings → Rules |
 | OpenCode | `punk connect opencode` | a JS plugin written to `.opencode/plugins/` (or `~/.config/opencode/plugins/` without `--project`) | system-prompt injection once per session, via OpenCode's `experimental.chat.system.transform` hook (marked experimental upstream) |
 | pi | `punk connect pi` | a TS extension written to `.pi/extensions/` (or `~/.pi/agent/extensions/` without `--project`; project-local extensions only load once pi has trusted the project) | system-prompt injection once per session, via pi's `before_agent_start` hook (fires once per submitted prompt upstream; gated here to the session's first prompt) |
-| Antigravity CLI | `punk connect antigravity` | a `hooks.json` merge under a `punk` hook-name key (`.agents/hooks.json`, or `~/.gemini/config/hooks.json` without `--project`): PostToolUse, PreInvocation (session start), and Stop (Stop answers `{"decision":"allow"}`, never `"continue"`, and PostToolUse always answers the required empty `{}`); no UserPromptSubmit capture - Antigravity's hook payloads carry no prompt text at all | via PreInvocation, gated to the conversation's first model call (`invocationNum==0`) since Antigravity has no session-start hook of its own: `{"injectSteps":[{"ephemeralMessage":...}]}` |
+| Antigravity CLI | `punk connect antigravity` | Merges `SessionStart`, `PreInvocation`, `PostToolUse` and `Stop` into `~/.gemini/config/hooks.json` or `.agents/hooks.json` with `--project`. The first invocation of each turn captures a nonempty `lastUserInput`. | `SessionStart` supplies memory via `injectSteps[].systemMessage.systemMessage`. Use `--messaging` for inbox delivery at `PreInvocation` and eligible `Stop` events. |
 | GitHub Copilot CLI | `punk connect copilot` | punk's own `.github/hooks/punk.json` (or `~/.copilot/hooks/punk.json` without `--project`): SessionStart, UserPromptSubmit, PostToolUse, Stop, and SessionEnd, registered under their PascalCase names to select Copilot's snake_case "VS Code compatible" payload shape | additionalContext on SessionStart (documented in the hooks reference; fail-safe if ignored) |
 | Hermes Agent | `punk connect hermes` | a `~/.hermes/config.yaml` merge of shell-hook entries (`on_session_start`, `pre_llm_call`, `post_tool_call`, `post_llm_call`); `on_session_end` is left unwired on purpose so its bare completed/interrupted pair cannot overwrite `post_llm_call`'s real assistant text on the same capture key. Hermes prompts for hook consent on first run unless `hooks_auto_accept` is set | native: `pre_llm_call` answers `{"context": ...}`, gated to the session's first turn via the payload's own `is_first_turn` |
 | OpenClaw | `punk connect openclaw` | a JS plugin written to `~/.openclaw/plugins/punk-memory/` plus a `config.json` entry enabling it (`session_start`, `before_prompt_build`, `after_tool_call`, `agent_end`). Connecting also sets that entry's `hooks.allowConversationAccess` and `hooks.allowPromptInjection`, without which OpenClaw blocks the capture/injection hook | native: `before_prompt_build` returns `prependContext`, once per session |
 | Codex CLI | `punk connect codex` | a `$CODEX_HOME/hooks.json` merge (SessionStart `startup\|resume`, UserPromptSubmit, PostToolUse, Stop) plus the `[features] hooks = true` flag and the punk MCP entry in `$CODEX_HOME/config.toml` inside a punk-managed block; accept the one-time hook-trust prompt | native: the same nested `hookSpecificOutput.additionalContext` envelope on SessionStart and UserPromptSubmit; set `[tui] terminal_title = []` to suppress upstream spinner title re-emission (the original user confirmed this stopped visible repetition) (see `docs/investigations/codex-0.153.4-terminal-spam.md`) |
+| Cline | `punk connect cline` | six native hook files in the global Hooks directory or the project's `.clinerules/hooks` | catch-up on TaskStart and UserPromptSubmit in Cline 4.1.20+ |
 
 ### Seeding an existing codebase
 
@@ -455,7 +541,7 @@ on the version they started with). Skills are
 | MCP | `punk mcp` (stdio) or `/mcp` (HTTP). Connect selects the lean `agent` toolset: memory reads/writes, `search_skills`/`load_skill`, registration, taskboards, claims and feedback. Messaging adds four message tools and `list_region_members`. The `full` toolset adds domain-agent tasks, history, relationship editing, diagnostics and other operator tools; inspect `tools/list` for the actual server capabilities. |
 | A2A (in) | `POST /v1/a2a` (Agent2Agent v0.3 JSON-RPC + SSE): `message/send`, `message/stream`, `tasks/{get,cancel,resubscribe}`, push configs; card at `/.well-known/agent-card.json` |
 | A2A (out) | delegate to foreign agents: `punk a2a card\|send` (CLI) or the `delegate` MCP tool over `a2a.remotes` |
-| CLI | `serve` / `migrate` / `validate` / `apikey` / `export` + `import` (memory JSONL) / `a2a` / `itbench` / `membench` / `hook` / `connect` / `skills` |
+| CLI | `demo` / `doctor` / `verify` / `serve` / `migrate` / `validate` / `apikey` / `export` + `import` (memory JSONL) / `a2a` / `itbench` / `membench` / `hook` / `connect` / `skills` |
 | Evals | `punk replay` (golden-ledger trajectory), `punk itbench run` (ITBench SRE faulty-entity scoring), `punk membench` (recall@k + MRR) |
 | OTel | `invoke_agent`, `chat`, `execute_tool`, `task.route` spans, OTLP export |
 
@@ -492,15 +578,30 @@ completion report is not independent evidence that the work passed review.
 
 Every coordination call by a registered agent updates its `last_seen_at`, so a quiet region can be told apart from a dead one. A holder re-claiming its own key extends the lease.
 
-## Brain view
-
-Open the server in a browser and you get the brain: an anatomical brain rendered as dark glass with a neuron lattice inside, served from `/` (alias `/brain`). Each region is one namespace; regions light up and signals run along axons as agents write, claim and finish tasks, and a side log narrates events in plain language, coalescing bursts into a single row. Every asset ships inside the binary (embedded Three.js and mesh), so the page needs no network; on an authenticated server it reads the bearer token from the `amk` localStorage key, same as the operator console at `/ui`.
-
-Mesh attribution: the brain mesh is derived from BodyParts3D (CC BY-SA 2.1 JP). The attribution text lives at `internal/api/ui/mesh/NOTICE` and is served at `/brain/mesh/NOTICE`; the mesh is rebuilt by `scripts/brain-mesh/build.py`.
-
 ## Operator console
 
-`/ui` is a responsive single-page app (dark, one crimson accent, hairline rows rather than cards) with six views: Board (per-namespace task board), Messages, Agents, Approvals (proposal and parked-task queue), Tasks (the global task ledger) and Costs. It has its own namespace rail; the `amk` localStorage token is shared with the brain view, while `ns` (the selected namespace) is kept under its own key for continuity with the console it replaces. It polls every 5 seconds. Styling is Tailwind CSS compiled at build time with `scripts/build-ui.sh` into `internal/api/ui/console.css`, a generated file that is committed and embedded, so the console needs no network and no CDN. Tailwind emits only the utilities it finds referenced, so the CSS must be regenerated after editing any of `internal/api/ui/index.html`, `internal/api/ui/console.js` or `internal/api/ui/console.src.css`, and before committing.
+Open `/ui` to check **Overview**, **Board**, **Memory**, **Messages**, **Agents**
+and **Runtime**. Start at `/ui#setup` for a two-agent demo, connection checks
+and a write-and-recall exercise. The Board shows task dependencies and the
+handoff timeline. Memory includes ranked search, revision history and linked
+evidence. Review proposed changes in Runtime before recording a decision.
+
+The console follows live events and periodically reconciles with the server.
+Global counts come from a cached overview. The Board updates its selected
+namespace from the same response as its columns. See the
+[operator guide](docs/operator-console.md) for upgrades, API examples,
+approval rules and testing instructions.
+
+## Brain view
+
+Open `/` or `/brain` to see activity by namespace. The home page links to the
+console and connection guide. A keyed server prompts you to sign in through
+the console. Both pages use the same browser credential. The activity log
+and navigation also work without WebGL.
+
+The brain mesh is derived from BodyParts3D (CC BY-SA 2.1 JP). Attribution
+lives in `internal/api/ui/mesh/NOTICE` and is served at `/brain/mesh/NOTICE`.
+Use `scripts/brain-mesh/build.py` to rebuild the mesh.
 
 ```sh
 punk brain            # print the brain URL of a running server

@@ -250,3 +250,44 @@ func TestMCPAuthzDisabledCompatHTTP(t *testing.T) {
 		t.Fatal("off-mode notification missing")
 	}
 }
+
+func TestSubmitTaskAuthzEnforcement(t *testing.T) {
+	g := mcpAuthzRigNew(t, true)
+	ctx := context.Background()
+
+	// Alice holds read+write on ns-a ONLY. Submitting to ns-b must be denied.
+	alice := g.connect(t)
+	if out, denied, _ := call(t, alice, "submit_task", map[string]any{"source": "ns-b", "kind": "investigate"}); !denied {
+		t.Fatalf("alice submit_task to ns-b must be denied: %s", out)
+	}
+	if out, denied, hadErr := call(t, alice, "submit_task", map[string]any{"source": "ns-a", "kind": "investigate"}); denied || hadErr {
+		t.Fatalf("alice submit_task to ns-a failed: denied=%v err=%v out=%s", denied, hadErr, out)
+	}
+
+	// Write-only or read-only subject cannot submit_task because runtime both reads and writes source.
+	roTok, err := g.keys.Create(ctx, "ro-key", "ro-subj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "ro-subj", "ns-ro", authz.OpRead); err != nil {
+		t.Fatal(err)
+	}
+	g.token = roTok
+	ro := g.connect(t)
+	if out, denied, _ := call(t, ro, "submit_task", map[string]any{"source": "ns-ro"}); !denied {
+		t.Fatalf("read-only submit_task must be denied: %s", out)
+	}
+
+	woTok, err := g.keys.Create(ctx, "wo-key", "wo-subj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.az.Grant(ctx, "wo-subj", "ns-wo", authz.OpWrite); err != nil {
+		t.Fatal(err)
+	}
+	g.token = woTok
+	wo := g.connect(t)
+	if out, denied, _ := call(t, wo, "submit_task", map[string]any{"source": "ns-wo"}); !denied {
+		t.Fatalf("write-only submit_task must be denied: %s", out)
+	}
+}

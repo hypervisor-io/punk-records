@@ -652,8 +652,8 @@ func (s *Server) handleAgentContext(w http.ResponseWriter, r *http.Request) {
 	// marker read -> assemble -> compare -> record window below yields
 	// exactly one non-empty response and one bookkeeping write.
 	event := sanitizeID(r.URL.Query().Get("event"))
-	if sid != "" && event != "" {
-		unlock := s.delivery.lock(ns + "|" + sid + "|" + event)
+	if sid != "" {
+		unlock := s.delivery.lock(ns + "|" + sid)
 		defer unlock()
 	}
 	maxTokens := queryMaxTokens(r)
@@ -950,15 +950,17 @@ func (s *Server) handleAgentTurnContext(w http.ResponseWriter, r *http.Request, 
 	// (ns, sid, pid) so exactly one of them assembles and delivers.
 	pid := sanitizeID(r.URL.Query().Get("pid"))
 	delivered := map[string]bool{}
-	if sid != "" && pid != "" {
-		unlock := s.delivery.lock(ns + "|" + sid + "|turn|" + pid)
+	if sid != "" {
+		unlock := s.delivery.lock(ns + "|" + sid)
 		defer unlock()
-		delivered = s.readDeliveredTurns(r.Context(), ns, sid)
-		if delivered[pid] {
-			// Duplicate transport delivery of an already-issued
-			// turn: answer empty, record nothing.
-			writeJSON(w, http.StatusOK, agentContextOut{Namespace: ns, Context: "", FactIDs: []string{}})
-			return
+		if pid != "" {
+			delivered = s.readDeliveredTurns(r.Context(), ns, sid)
+			if delivered[pid] {
+				// Duplicate transport delivery of an already-issued
+				// turn: answer empty, record nothing.
+				writeJSON(w, http.StatusOK, agentContextOut{Namespace: ns, Context: "", FactIDs: []string{}})
+				return
+			}
 		}
 	}
 	maxTokens := queryMaxTokens(r)

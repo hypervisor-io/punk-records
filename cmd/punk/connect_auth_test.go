@@ -42,6 +42,7 @@ func isolatedOpenCodeConnect(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("PUNK_MESSAGING", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
 	t.Setenv("PUNK_CREDENTIALS", filepath.Join(root, "missing-credentials.json"))
 	t.Chdir(root)

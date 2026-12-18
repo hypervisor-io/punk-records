@@ -331,19 +331,6 @@ func encodeSettings(settings map[string]any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// quotePunkPath double-quotes punkPath when it contains whitespace, so the
-// shell doesn't split it into multiple words; isPunkManaged/
-// isPunkManagedCursor both tolerate that optional quoting when recognizing
-// the command on a later run. Shared by punkHookCommand and
-// punkCursorHookCommand - the only difference between the two commands is
-// the subcommand/flags that follow the (possibly quoted) path.
-func quotePunkPath(punkPath string) string {
-	if strings.ContainsAny(punkPath, " \t") {
-		return `"` + punkPath + `"`
-	}
-	return punkPath
-}
-
 // punkHookCommand builds the shell command punk's managed hook group
 // invokes.
 func punkHookCommand(punkPath, serverURL, ns string) string {
@@ -353,12 +340,12 @@ func punkHookCommand(punkPath, serverURL, ns string) string {
 // punkHookCommandFrom is punkHookCommand with an explicit --from for
 // agents whose payload needs a named entry point (see RunFrom).
 func punkHookCommandFrom(punkPath, serverURL, ns, from string) string {
-	cmd := fmt.Sprintf("%s hook --url %s", quotePunkPath(punkPath), serverURL)
+	cmd := fmt.Sprintf("%s hook --url %s", ShellQuote(punkPath), ShellQuote(serverURL))
 	if from != "" {
 		cmd += " --from " + from
 	}
 	if ns != "" {
-		cmd += " --ns " + ns
+		cmd += " --ns " + ShellQuote(ns)
 	}
 	return cmd
 }
@@ -485,44 +472,81 @@ func isPunkManagedGroup(group any, punkPath string) bool {
 // just "hook") that it does not defeat the primary rule's precision: the
 // hook-inspector example above never contains "punk hook --url ", so it
 // is never caught by either rule.
-func isPunkManaged(cmd, punkPath string) bool {
-	if idx := strings.Index(cmd, punkPath); idx >= 0 {
-		rest := cmd[idx+len(punkPath):]
-		rest = strings.TrimPrefix(rest, `"`)
-		const tok = " hook"
-		if strings.HasPrefix(rest, tok) {
-			after := rest[len(tok):]
-			if after == "" {
-				return true
-			}
-			// "punk hook inbox ..." is the messaging entry, managed by
-			// isPunkManagedInbox, and "punk hook wake ..." is the native
-			// wake entry, managed by isPunkManagedWake: the capture merge
-			// must never replace or delete either (and vice versa).
-			if isInboxSubcommand(after) || isWakeSubcommand(after) {
-				return false
-			}
-			switch after[0] {
-			case ' ', '\t':
-				return true
+func matchPunkPrefix(cmd, punkPath, subcmd string, checkAfter func(after string) bool) bool {
+	candidates := []string{ShellQuote(punkPath)}
+	if punkPath != "" && punkPath != candidates[0] {
+		candidates = append(candidates, punkPath)
+	}
+	for _, p := range candidates {
+		if idx := strings.Index(cmd, p); idx >= 0 {
+			rest := cmd[idx+len(p):]
+			rest = strings.TrimPrefix(rest, `"`)
+			rest = strings.TrimPrefix(rest, `'`)
+			if strings.HasPrefix(rest, subcmd) {
+				if checkAfter(rest[len(subcmd):]) {
+					return true
+				}
 			}
 		}
 	}
+	return false
+}
 
-	const marker = "punk hook --url "
-	idx := strings.Index(cmd, marker)
-	if idx < 0 {
-		return false
+func matchPunkFallback(cmd, subcmd, tailMarker string, requireBoundary bool) bool {
+	for _, q := range []string{"", "'", `"`} {
+		marker := "punk" + q + subcmd + tailMarker
+		idx := strings.Index(cmd, marker)
+		if idx < 0 {
+			continue
+		}
+		if idx != 0 {
+			switch cmd[idx-1] {
+			case '/', '\\', '"', '\'':
+			default:
+				continue
+			}
+		}
+		if !requireBoundary {
+			return true
+		}
+		tail := cmd[idx+len(marker):]
+		if tail == "" || tail[0] == ' ' || tail[0] == '\t' {
+			return true
+		}
 	}
-	if idx == 0 {
+	return false
+}
+
+func matchPunkCommand(cmd, punkPath, subcmd, flagSuffix string) bool {
+	if matchPunkPrefix(cmd, punkPath, subcmd, func(after string) bool {
+		if !strings.HasPrefix(after, flagSuffix) {
+			return false
+		}
+		tail := after[len(flagSuffix):]
+		return tail == "" || tail[0] == ' ' || tail[0] == '\t'
+	}) {
 		return true
 	}
-	switch cmd[idx-1] {
-	case '/', '\\', '"':
+	return matchPunkFallback(cmd, subcmd, flagSuffix, true)
+}
+
+func isPunkManaged(cmd, punkPath string) bool {
+	if matchPunkPrefix(cmd, punkPath, " hook", func(after string) bool {
+		if after == "" {
+			return true
+		}
+		// "punk hook inbox ..." is the messaging entry, managed by
+		// isPunkManagedInbox, and "punk hook wake ..." is the native
+		// wake entry, managed by isPunkManagedWake: the capture merge
+		// must never replace or delete either (and vice versa).
+		if isInboxSubcommand(after) || isWakeSubcommand(after) {
+			return false
+		}
+		return after[0] == ' ' || after[0] == '\t'
+	}) {
 		return true
-	default:
-		return false
 	}
+	return matchPunkFallback(cmd, " hook", " --url ", false)
 }
 
 // isInboxSubcommand reports whether after (the text following
@@ -574,47 +598,7 @@ func isInboxSubcommand(after string) bool {
 // isPunkManagedCursor's doc comment for why that combination does not arise
 // in practice.
 func isPunkManagedFromAgent(cmd, punkPath, agent string) bool {
-	from := " --from " + agent
-	if idx := strings.Index(cmd, punkPath); idx >= 0 {
-		rest := cmd[idx+len(punkPath):]
-		rest = strings.TrimPrefix(rest, `"`)
-		const tok = " hook"
-		if strings.HasPrefix(rest, tok) {
-			after := rest[len(tok):]
-			if strings.HasPrefix(after, from) {
-				tail := after[len(from):]
-				if tail == "" {
-					return true
-				}
-				switch tail[0] {
-				case ' ', '\t':
-					return true
-				}
-			}
-		}
-	}
-
-	marker := "punk hook" + from
-	idx := strings.Index(cmd, marker)
-	if idx < 0 {
-		return false
-	}
-	if idx != 0 {
-		switch cmd[idx-1] {
-		case '/', '\\', '"':
-		default:
-			return false
-		}
-	}
-	tail := cmd[idx+len(marker):]
-	if tail != "" {
-		switch tail[0] {
-		case ' ', '\t':
-		default:
-			return false
-		}
-	}
-	return true
+	return matchPunkCommand(cmd, punkPath, " hook", " --from "+agent)
 }
 
 // writePreservingSymlinkAndMode is the shared write tail for every

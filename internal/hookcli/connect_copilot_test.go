@@ -406,3 +406,28 @@ func TestConnectCopilotWithoutMessagingHasNoInboxEntries(t *testing.T) {
 		t.Fatalf("non-messaging connect wrote an inbox entry: %s", raw)
 	}
 }
+
+func TestConnectCopilotShellQuotingIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "punk.json")
+	punkPath := "/opt/it's $(id);x/punk"
+	serverURL := "http://x:9090/a'b;id;$(id)"
+
+	changed, err := ConnectCopilotMessaging(path, punkPath, serverURL)
+	if err != nil || !changed {
+		t.Fatalf("first: changed=%v err=%v", changed, err)
+	}
+	changed, err = ConnectCopilotMessaging(path, punkPath, serverURL)
+	if err != nil || changed {
+		t.Fatalf("reconnect: changed=%v err=%v", changed, err)
+	}
+	raw, _ := os.ReadFile(path)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	cmd := doc["hooks"].(map[string]any)["Stop"].([]any)[0].(map[string]any)["command"].(string)
+	if !strings.Contains(cmd, ShellQuote(punkPath)) || !strings.Contains(cmd, ShellQuote(serverURL)) {
+		t.Fatalf("expected single-quoted values in %q", cmd)
+	}
+}

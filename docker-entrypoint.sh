@@ -6,6 +6,6 @@
 #   punk: ping sqlite: unable to open database file (14)
 set -e
 if [ "$1" = "serve" ]; then
-    punk migrate up --config /app/config.yaml
+    punk migrate --config /app/config.yaml up
 fi
 exec punk "$@"
