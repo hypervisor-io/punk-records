@@ -1,5 +1,65 @@
 # Changelog
 
+## v1.16.0 (2026-12-19)
+
+Hardening, storage retention, Antigravity CLI v1.6.0 support,
+slash-command arguments, role preservation across hooks, and operator
+console/CLI improvements.
+
+### Added
+
+- **Antigravity CLI v1.6.0 adapter.** Adds `SessionStart`,
+  `PreInvocation` (`lastUserInput`), `PostToolUse` (`toolCall`), and
+  `Stop` (`continuationActive`) handling, switches to `systemMessage`
+  output, supports `--ns` pinning and `url`/`serverUrl` config detection,
+  and parameterizes `connect verify` warnings by client.
+- **Slash-command arguments.** Adds explicit usage, argument, and header
+  handling across all six punk commands (`punk-join`, `punk-peers`,
+  `punk-send`, `punk-inbox`, `punk-handoff`, `punk-consolidate`),
+  `Arguments: $ARGUMENTS` for OpenCode commands, optional `namespace`/
+  `role`/`id` MCP prompt arguments, and Claude Code `argument-hint`
+  metadata.
+- **Background role preservation (`preserve_role`).** Adds
+  `RegisterPreserveRole` and a `preserve_role` option on member
+  registration so background hooks, the OpenCode plugin, and wake
+  runners stop overwriting an agent's explicit role (such as `planner`).
+- **Schema migrations `0029`–`0031` (SQLite + Postgres).** Adds
+  `0029_unique_work_claims`, `0030_proposal_review`, and
+  `0031_outbox_attempts`.
+- **Console explorer and CLI tooling.** Adds memory explorer views,
+  proposal review decisions and valid state transitions, and
+  `punk demo`, `punk verify`, and expanded `punk doctor` checks, plus
+  updated operator console, transfer, and Compose/Caddy documentation.
+
+### Fixed
+
+- **Security and authorization hardening.** Applies POSIX `ShellQuote`
+  across hook and shell-env builders; hardens A2A push against SSRF,
+  redirects, and token leakage with a bounded async worker pool;
+  enforces `task.Source` read/write authz; prevents inbox-binding
+  hijacking via `SetInboxBindingFor`; defaces `UNTRUSTED_DATA` fences;
+  caps subagent autonomy and debits parent spend; hardens MCP client
+  redirects/origins; cleans shell env on `logout` and blocks cleartext
+  remote keys; gates the central Compose/Caddy bootstrap endpoint and
+  configures `trusted_proxies`; and honors per-namespace
+  `defense_policies` in `ImportJSONL` and `WriteDocument`.
+- **Storage, memory, and runtime reliability.** Adds batched outbox,
+  claim, and pipeline-run retention sweeps; enables
+  `auto_vacuum(INCREMENTAL)` on fresh SQLite DBs; adds `DrainOutbox`
+  retry/backoff; uses Postgres advisory locks in `ClaimWork`; stamps
+  `created_at` inside the write transaction; prefixes `embedText(key, body)`
+  with entity embedding reuse and a `source_facts` cap; guards
+  `ReapExpired` atomically; adds `(created_at, id)` tie-breaks; fixes
+  SQLite DSN `?`/`&` and `Rebind` single-quoted literal handling; uses
+  `Reader()` and quarantine in `liveVectorRows`; and fixes LLM
+  `wildcardMatch` and `context.WithoutCancel` usage recording.
+- **OpenCode, wake, console UI, and installer.** Catches up OpenCode
+  inbox during active turns; fixes wake TOCTOU/lock retention and
+  `nativewake` monotonic clocks/`busyUntil`; fixes stale-namespace races,
+  summary prefix lookup, null-prototype `agentsUnread`, non-destructive
+  action error banners, and brain overflow indicators in the UI; and
+  fixes `scripts/install.sh` and `skillmine` citation counts.
+
 ## v1.15.0 (2026-10-28)
 
 The coordination phase. Agent messaging now gives every context-capable
