@@ -145,7 +145,7 @@ func TestBuiltPunkClaudeCodexInboxHooksDeliver(t *testing.T) {
 			guidance := "[PUNK ROUTING] Your punk messaging address is " + addr + " in namespace " + ns + ".\n" +
 				"Send: send_message(namespace=\"" + ns + "\", sender=\"" + addr + "\", recipient=\"<their address>\", body=\"...\"). " +
 				"Read/ack: read_messages/ack_messages(namespace=\"" + ns + "\", agent=\"" + addr + "\").\n" +
-				"Use exactly this address and namespace; never invent aliases or namespaces. " +
+				"Default to this address and namespace; never invent aliases or namespaces. If the user explicitly asks to join a different namespace, call join with that namespace and this address to rebind this inbox. " +
 				"There is no idle wake: an idle session picks up messages on its next prompt.\n"
 			wantRaw, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]any{
 				"hookEventName": "SessionStart", "additionalContext": guidance}})

@@ -207,7 +207,7 @@ func TestInboxRoutingIdentityBindingLine(t *testing.T) {
 	wantPlain := "[PUNK ROUTING] Your punk messaging address is fake:s1 in namespace ns1.\n" +
 		`Send: send_message(namespace="ns1", sender="fake:s1", recipient="<their address>", body="..."). ` +
 		`Read/ack: read_messages/ack_messages(namespace="ns1", agent="fake:s1").` + "\n" +
-		"Use exactly this address and namespace; never invent aliases or namespaces. "
+		"Default to this address and namespace; never invent aliases or namespaces. If the user explicitly asks to join a different namespace, call join with that namespace and this address to rebind this inbox. "
 	if plain != wantPlain {
 		t.Fatalf("unbound block changed shape:\n got %q\nwant %q", plain, wantPlain)
 	}

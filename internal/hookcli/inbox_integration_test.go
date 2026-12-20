@@ -190,7 +190,7 @@ func nativeExpectedRouting(client, addr, bindingLine string) string {
 	base := "[PUNK ROUTING] Your punk messaging address is " + addr + " in namespace team.\n" +
 		bindingLine +
 		"Send: send_message(namespace=\"team\", sender=\"" + addr + "\", recipient=\"<their address>\", body=\"...\"). Read/ack: read_messages/ack_messages(namespace=\"team\", agent=\"" + addr + "\").\n" +
-		"Use exactly this address and namespace; never invent aliases or namespaces. "
+		"Default to this address and namespace; never invent aliases or namespaces. If the user explicitly asks to join a different namespace, call join with that namespace and this address to rebind this inbox. "
 	switch client {
 	case "claude-code", "codex":
 		return base + "There is no idle wake: an idle session picks up messages on its next prompt.\n"

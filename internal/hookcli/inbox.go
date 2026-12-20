@@ -722,7 +722,7 @@ func inboxRoutingIdentity(ns, address string, bound *inboxBinding) string {
 		inboxRoutingBindingLine(bound) +
 		"Send: send_message(namespace=" + quoteArg(ns) + ", sender=" + quoteArg(address) + ", recipient=\"<their address>\", body=\"...\"). " +
 		"Read/ack: read_messages/ack_messages(namespace=" + quoteArg(ns) + ", agent=" + quoteArg(address) + ").\n" +
-		"Use exactly this address and namespace; never invent aliases or namespaces. "
+		"Default to this address and namespace; never invent aliases or namespaces. If the user explicitly asks to join a different namespace, call join with that namespace and this address to rebind this inbox. "
 }
 
 // inboxRoutingGuidance is the routing identity plus the wake capability
